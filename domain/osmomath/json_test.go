@@ -444,3 +444,49 @@ func TestJSONMarshalOptions_SkipsNestedEncoder(t *testing.T) {
 	}
 	require.Less(t, allocs(sqsosmomath.JSONMarshalOptions), allocs())
 }
+
+// TestJSONMarshalOptions_BigDecMatchesMethod requires byte-identical output for BigDec including
+// nil, zero, negative, sub-unit and 1024-bit max boundary values.
+func TestJSONMarshalOptions_BigDecMatchesMethod(t *testing.T) {
+	bigDecs := []cosmosmath.BigDec{
+		{},
+		cosmosmath.ZeroBigDec(),
+		cosmosmath.OneBigDec(),
+		cosmosmath.MustNewBigDecFromStr("-1"),
+		cosmosmath.MustNewBigDecFromStr("0.000000000000000000000000000000000001"),
+		cosmosmath.MustNewBigDecFromStr("-0.000000000000000000000000000000000001"),
+		cosmosmath.MustNewBigDecFromStr("168.384233866094296071718173469546211456"),
+		cosmosmath.MustNewBigDecFromStr(maxBigDec),
+		cosmosmath.MustNewBigDecFromStr("-" + maxBigDec),
+	}
+	for _, b := range bigDecs {
+		model := struct {
+			V cosmosmath.BigDec  `json:"v"`
+			P *cosmosmath.BigDec `json:"p"`
+		}{V: b, P: &b}
+		want, err := json.Marshal(model)
+		require.NoError(t, err)
+		got, err := json.Marshal(model, sqsosmomath.JSONMarshalOptions)
+		require.NoError(t, err)
+		require.Equal(t, string(want), string(got), "bigdec %v", b)
+	}
+}
+
+func TestAppendQuotedIntAsLegacyDec(t *testing.T) {
+	maxInt256, ok := sdkmath.NewIntFromString(maxInt)
+	require.True(t, ok)
+	for _, v := range []sdkmath.Int{
+		sdkmath.ZeroInt(),
+		sdkmath.OneInt(),
+		sdkmath.NewInt(-7),
+		sdkmath.NewInt(math.MaxInt64),
+		sdkmath.NewInt(math.MinInt64),
+		maxInt256,
+		maxInt256.Neg(),
+	} {
+		want, err := sdkmath.LegacyNewDecFromInt(v).MarshalJSON()
+		require.NoError(t, err)
+		got := sqsosmomath.AppendQuotedIntAsLegacyDec(nil, v.BigIntMut())
+		require.Equal(t, string(want), string(got))
+	}
+}

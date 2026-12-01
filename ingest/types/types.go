@@ -2,6 +2,7 @@ package types
 
 import (
 	"fmt"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -68,18 +69,49 @@ type PoolI interface {
 	Validate(minUOSMOTVL osmomath.Int) error
 }
 
+// CoreJSONProvider is implemented by pools that can cache and serve their pre-serialized
+// core response JSON prefix (all PoolResponse fields except apr_data and fees_data).
+type CoreJSONProvider interface {
+	GetOrBuildCoreJSON(build func(chainModel poolmanagertypes.PoolI, sqsModel SQSPool) ([]byte, error)) ([]byte, error)
+}
+
+// IncentiveFromAPR derives the pool's incentive type from its APR data.
+func IncentiveFromAPR(apr passthroughdomain.PoolAPRDataStatusWrap) api.IncentiveType {
+	if apr.SuperfluidAPR.Lower != 0 && apr.SuperfluidAPR.Upper != 0 {
+		return api.IncentiveType_SUPERFLUID
+	}
+	if apr.OsmosisAPR.Lower != 0 && apr.OsmosisAPR.Upper != 0 {
+		return api.IncentiveType_OSMOSIS
+	}
+	if apr.BoostAPR.Lower != 0 && apr.BoostAPR.Upper != 0 {
+		return api.IncentiveType_BOOST
+	}
+	return api.IncentiveType_NONE
+}
+
 var _ PoolI = &PoolWrapper{}
+var _ CoreJSONProvider = &PoolWrapper{}
+
+// cachedPoolCoreJSON holds a pre-serialized JSON prefix of a pool's immutable-until-updated
+// response fields (chain_model, balances, type, spread_factor, liquidity_cap, liquidity_cap_error),
+// tagged with the coreVersion at which those fields were snapshotted.
+type cachedPoolCoreJSON struct {
+	version uint64
+	data    []byte
+}
 
 type PoolWrapper struct {
 	chainModel atomic.Pointer[poolmanagertypes.PoolI]
 	sqsModel   atomic.Pointer[SQSPool]
-	// sqsModelMu serialises the writers of sqsModel. The liquidity cap setters read the model,
-	// change one field and store it back, from both the ingest and the pricing goroutines:
-	// unserialised, one of two concurrent updates is lost. Readers do not take it.
-	sqsModelMu sync.Mutex
-	aprData    atomic.Pointer[passthroughdomain.PoolAPRDataStatusWrap]
-	feesData   atomic.Pointer[passthroughdomain.PoolFeesDataStatusWrap]
-	tickModel  atomic.Pointer[TickModel]
+	// sqsModelMu serialises writers of chainModel, sqsModel, and coreVersion so concurrent
+	// updates neither overwrite each other nor leave stale cached JSON bytes behind.
+	// Readers do not take it.
+	sqsModelMu  sync.Mutex
+	coreVersion atomic.Uint64
+	coreJSON    atomic.Pointer[cachedPoolCoreJSON]
+	aprData     atomic.Pointer[passthroughdomain.PoolAPRDataStatusWrap]
+	feesData    atomic.Pointer[passthroughdomain.PoolFeesDataStatusWrap]
+	tickModel   atomic.Pointer[TickModel]
 }
 
 func NewPool(chainModel poolmanagertypes.PoolI, sqsModel SQSPool) *PoolWrapper {
@@ -103,13 +135,20 @@ func (p *PoolWrapper) GetType() poolmanagertypes.PoolType {
 
 // GetPoolLiquidityCap implements PoolI.
 func (p *PoolWrapper) GetPoolLiquidityCap() osmomath.Int {
-	return p.GetSQSPoolModel().PoolLiquidityCap
+	if model := p.sqsModel.Load(); model != nil {
+		return model.PoolLiquidityCap
+	}
+	return osmomath.Int{}
 }
 
 // GetPoolDenoms implements PoolI.
 func (p *PoolWrapper) GetPoolDenoms() []string {
-	denoms := make([]string, len(p.GetSQSPoolModel().PoolDenoms))
-	copy(denoms, p.GetSQSPoolModel().PoolDenoms)
+	model := p.sqsModel.Load()
+	if model == nil || len(model.PoolDenoms) == 0 {
+		return []string{}
+	}
+	denoms := make([]string, len(model.PoolDenoms))
+	copy(denoms, model.PoolDenoms)
 
 	sort.Strings(denoms)
 	return denoms
@@ -117,7 +156,12 @@ func (p *PoolWrapper) GetPoolDenoms() []string {
 
 // SetUnderlyingPool implements PoolI.
 func (p *PoolWrapper) SetUnderlyingPool(model poolmanagertypes.PoolI) {
+	p.sqsModelMu.Lock()
+	p.coreVersion.Add(1)
 	p.chainModel.Store(&model)
+	p.coreJSON.Store(nil)
+	p.coreVersion.Add(1)
+	p.sqsModelMu.Unlock()
 }
 
 // GetUnderlyingPool implements PoolI.
@@ -131,9 +175,11 @@ func (p *PoolWrapper) GetUnderlyingPool() poolmanagertypes.PoolI {
 // SetSQSPoolModel implements PoolI.
 func (p *PoolWrapper) SetSQSPoolModel(model SQSPool) {
 	p.sqsModelMu.Lock()
-	defer p.sqsModelMu.Unlock()
-
+	p.coreVersion.Add(1)
 	p.sqsModel.Store(&model)
+	p.coreJSON.Store(nil)
+	p.coreVersion.Add(1)
+	p.sqsModelMu.Unlock()
 }
 
 // GetSQSPoolModel implements PoolI.
@@ -142,6 +188,46 @@ func (p *PoolWrapper) GetSQSPoolModel() SQSPool {
 		return *model
 	}
 	return SQSPool{}
+}
+
+// GetOrBuildCoreJSON returns cached pre-serialized core JSON bytes for this pool, building and
+// caching them via build if absent or invalidated by a subsequent mutation.
+//
+// The seqlock-style even/odd coreVersion ensures cached bytes are always built from a consistent
+// (chainModel, sqsModel) snapshot and never served stale after any setter completes. Under extreme
+// write contention (more than maxSnapshotAttempts concurrent updates), it falls back to building
+// without caching.
+func (p *PoolWrapper) GetOrBuildCoreJSON(build func(chainModel poolmanagertypes.PoolI, sqsModel SQSPool) ([]byte, error)) ([]byte, error) {
+	if v := p.coreVersion.Load(); v&1 == 0 {
+		if cached := p.coreJSON.Load(); cached != nil && cached.version == v {
+			return cached.data, nil
+		}
+	}
+
+	const maxSnapshotAttempts = 4
+	for range maxSnapshotAttempts {
+		v1 := p.coreVersion.Load()
+		if v1&1 != 0 {
+			runtime.Gosched()
+			continue
+		}
+		chainModel := p.GetUnderlyingPool()
+		sqsModel := p.GetSQSPoolModel()
+		if p.coreVersion.Load() != v1 {
+			continue
+		}
+
+		bz, err := build(chainModel, sqsModel)
+		if err != nil {
+			return nil, err
+		}
+		if p.coreVersion.Load() == v1 {
+			p.coreJSON.Store(&cachedPoolCoreJSON{version: v1, data: bz})
+		}
+		return bz, nil
+	}
+
+	return build(p.GetUnderlyingPool(), p.GetSQSPoolModel())
 }
 
 // GetTickModel implements PoolI.
@@ -160,24 +246,7 @@ func (p *PoolWrapper) GetTickModel() (*TickModel, error) {
 
 // Incentive implements PoolI.
 func (p *PoolWrapper) Incentive() api.IncentiveType {
-	apr := p.GetAPRData()
-
-	checks := []struct {
-		apr       passthroughdomain.PoolDataRange
-		incentive api.IncentiveType
-	}{
-		{apr.SuperfluidAPR, api.IncentiveType_SUPERFLUID},
-		{apr.OsmosisAPR, api.IncentiveType_OSMOSIS},
-		{apr.BoostAPR, api.IncentiveType_BOOST},
-	}
-
-	for _, check := range checks {
-		if check.apr.Lower != 0 && check.apr.Upper != 0 {
-			return check.incentive
-		}
-	}
-
-	return api.IncentiveType_NONE
+	return IncentiveFromAPR(p.GetAPRData())
 }
 
 // SetTickModel implements PoolI.
@@ -210,34 +279,42 @@ func (p *PoolWrapper) Validate(minPoolLiquidityCapitalization osmomath.Int) erro
 
 // GetLiquidityCap implements PoolI.
 func (p *PoolWrapper) GetLiquidityCap() osmomath.Int {
-	return p.GetSQSPoolModel().PoolLiquidityCap
+	if model := p.sqsModel.Load(); model != nil {
+		return model.PoolLiquidityCap
+	}
+	return osmomath.Int{}
 }
 
 // SetLiquidityCap implements PoolI.
 func (p *PoolWrapper) SetLiquidityCap(liquidityCap math.Int) {
 	p.sqsModelMu.Lock()
-	defer p.sqsModelMu.Unlock()
-
+	p.coreVersion.Add(1)
 	sqsModel := p.GetSQSPoolModel()
 	sqsModel.PoolLiquidityCap = liquidityCap
-
 	p.sqsModel.Store(&sqsModel)
+	p.coreJSON.Store(nil)
+	p.coreVersion.Add(1)
+	p.sqsModelMu.Unlock()
 }
 
 // GetLiquidityCapError implements PoolI.
 func (p *PoolWrapper) GetLiquidityCapError() string {
-	return p.GetSQSPoolModel().PoolLiquidityCapError
+	if model := p.sqsModel.Load(); model != nil {
+		return model.PoolLiquidityCapError
+	}
+	return ""
 }
 
 // SetLiquidityCapError implements PoolI.
 func (p *PoolWrapper) SetLiquidityCapError(liquidityCapError string) {
 	p.sqsModelMu.Lock()
-	defer p.sqsModelMu.Unlock()
-
+	p.coreVersion.Add(1)
 	sqsModel := p.GetSQSPoolModel()
 	sqsModel.PoolLiquidityCapError = liquidityCapError
-
 	p.sqsModel.Store(&sqsModel)
+	p.coreJSON.Store(nil)
+	p.coreVersion.Add(1)
+	p.sqsModelMu.Unlock()
 }
 
 // SetAPRData implements PoolI.

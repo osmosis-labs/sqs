@@ -2,8 +2,11 @@ package http_test
 
 import (
 	"bytes"
+	"compress/gzip"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -14,6 +17,9 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/osmosis-labs/osmosis/osmomath"
+	"github.com/osmosis-labs/osmosis/v31/ingest/types/passthroughdomain"
+	"github.com/osmosis-labs/osmosis/v31/x/gamm/pool-models/balancer"
+	poolmanagertypes "github.com/osmosis-labs/osmosis/v31/x/poolmanager/types"
 	deliveryhttp "github.com/osmosis-labs/sqs/delivery/http"
 )
 
@@ -208,5 +214,132 @@ func TestWriteEvent(t *testing.T) {
 		require.Error(t, deliveryhttp.WriteEvent(res, map[string]any{"bad": make(chan int)}))
 		require.Zero(t, rec.Body.Len())
 		require.False(t, rec.Flushed)
+	})
+}
+
+func TestStreamJSON(t *testing.T) {
+	payload := `{"ok":true,"n":42}` + "\n"
+
+	serve := func(compress bool, acceptEncoding string) *httptest.ResponseRecorder {
+		e := deliveryhttp.NewEcho()
+		e.GET("/", func(c echo.Context) error {
+			return deliveryhttp.StreamJSON(c, http.StatusOK, compress, func(w io.Writer) error {
+				_, err := io.WriteString(w, payload)
+				return err
+			})
+		})
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		if acceptEncoding != "" {
+			req.Header.Set(echo.HeaderAcceptEncoding, acceptEncoding)
+		}
+		rec := httptest.NewRecorder()
+		e.ServeHTTP(rec, req)
+		return rec
+	}
+
+	t.Run("uncompressed without Accept-Encoding", func(t *testing.T) {
+		rec := serve(true, "")
+		require.Equal(t, http.StatusOK, rec.Code)
+		require.Equal(t, echo.MIMEApplicationJSON, rec.Header().Get(echo.HeaderContentType))
+		require.Empty(t, rec.Header().Get(echo.HeaderContentEncoding))
+		require.Equal(t, echo.HeaderAcceptEncoding, rec.Header().Get(echo.HeaderVary))
+		require.Equal(t, payload, rec.Body.String())
+	})
+
+	t.Run("gzip when accepted", func(t *testing.T) {
+		for _, hdr := range []string{"gzip", "deflate, gzip;q=0.5", "GZIP, br", "*", "*;q=0.8"} {
+			rec := serve(true, hdr)
+			require.Equal(t, http.StatusOK, rec.Code, hdr)
+			require.Equal(t, "gzip", rec.Header().Get(echo.HeaderContentEncoding), hdr)
+			require.Equal(t, echo.HeaderAcceptEncoding, rec.Header().Get(echo.HeaderVary), hdr)
+
+			zr, err := gzip.NewReader(rec.Body)
+			require.NoError(t, err, hdr)
+			got, err := io.ReadAll(zr)
+			require.NoError(t, err, hdr)
+			require.NoError(t, zr.Close(), hdr)
+			require.Equal(t, payload, string(got), hdr)
+		}
+	})
+
+	t.Run("respects gzip q=0 and rejects invalid q values", func(t *testing.T) {
+		for _, hdr := range []string{
+			"gzip;q=0, identity;q=1",
+			"gzip;q=0, *",
+			"gzip;q=0, gzip",
+			"gzip;q=1.5",
+			"gzip;q=inf",
+			"gzip;q=NaN",
+			"gzip;q=-0.5",
+			"*;q=0",
+		} {
+			rec := serve(true, hdr)
+			require.Equal(t, http.StatusOK, rec.Code, hdr)
+			require.Empty(t, rec.Header().Get(echo.HeaderContentEncoding), hdr)
+			require.Equal(t, payload, rec.Body.String(), hdr)
+		}
+	})
+
+	t.Run("compress=false ignores Accept-Encoding", func(t *testing.T) {
+		rec := serve(false, "gzip")
+		require.Equal(t, http.StatusOK, rec.Code)
+		require.Empty(t, rec.Header().Get(echo.HeaderContentEncoding))
+		require.Equal(t, payload, rec.Body.String())
+	})
+
+	t.Run("mid-stream write error aborts with ErrAbortHandler", func(t *testing.T) {
+		for _, acceptEncoding := range []string{"", "gzip"} {
+			e := deliveryhttp.NewEcho()
+			e.GET("/", func(c echo.Context) error {
+				return deliveryhttp.StreamJSON(c, http.StatusOK, true, func(w io.Writer) error {
+					_, _ = io.WriteString(w, `{"partial":`)
+					return errors.New("boom")
+				})
+			})
+			req := httptest.NewRequest(http.MethodGet, "/", nil)
+			if acceptEncoding != "" {
+				req.Header.Set(echo.HeaderAcceptEncoding, acceptEncoding)
+			}
+			rec := httptest.NewRecorder()
+
+			var panicked any
+			func() {
+				defer func() { panicked = recover() }()
+				e.ServeHTTP(rec, req)
+			}()
+			require.Equal(t, http.ErrAbortHandler, panicked, "acceptEncoding=%q", acceptEncoding)
+
+			if acceptEncoding == "gzip" && rec.Body.Len() > 0 {
+				zr, err := gzip.NewReader(bytes.NewReader(rec.Body.Bytes()))
+				if err == nil {
+					_, readErr := io.ReadAll(zr)
+					require.Error(t, readErr, "truncated gzip stream must not have a valid EOF trailer")
+				}
+			}
+		}
+	})
+}
+
+func TestJSONSerializer_PoolDependencyEdgeCases(t *testing.T) {
+	t.Run("balancer pool emits Address verbatim and nil TotalWeight as 18-decimal zero", func(t *testing.T) {
+		var pool poolmanagertypes.PoolI = &balancer.Pool{
+			Id:      7,
+			Address: "verbatim-address",
+		}
+		var buf bytes.Buffer
+		require.NoError(t, deliveryhttp.MarshalResponseWrite(&buf, pool))
+		require.Contains(t, buf.String(), `"address":"verbatim-address"`)
+		require.Contains(t, buf.String(), `"total_weight":"0.000000000000000000"`)
+	})
+
+	t.Run("fees_data preserves v1 HTML escaping", func(t *testing.T) {
+		fees := passthroughdomain.PoolFeesDataStatusWrap{
+			PoolFee: passthroughdomain.PoolFee{
+				FeesPercentage: "<0.1% & >0%",
+			},
+		}
+		var buf bytes.Buffer
+		require.NoError(t, deliveryhttp.MarshalResponseWrite(&buf, fees))
+		require.Contains(t, buf.String(), `"\u003c0.1% \u0026 \u003e0%"`)
 	})
 }

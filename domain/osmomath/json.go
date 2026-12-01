@@ -5,6 +5,8 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"math/big"
+	"strconv"
 
 	sdkmath "cosmossdk.io/math"
 	cosmosmath "github.com/osmosis-labs/osmosis/osmomath"
@@ -33,40 +35,111 @@ var JSONUnmarshalOptions = json.WithUnmarshalers(json.JoinUnmarshalers(
 	stringNumber(cosmosmath.NewBigDecFromStr),
 ))
 
-// JSONMarshalOptions encodes sdkmath.LegacyDec and Int (alias osmomath.Dec and osmomath.Int)
-// straight into the encoder. Pass it to json.Marshal where responses carry many such numbers; the
-// Echo response serializer uses it.
+// JSONMarshalOptions encodes sdkmath.LegacyDec, sdkmath.Int (alias osmomath.Dec and osmomath.Int),
+// and cosmosmath.BigDec straight into the encoder without intermediate string allocations. Pass it
+// to json.Marshal where responses carry many such numbers; the Echo response serializer uses it.
 //
-// Each type's MarshalJSON formats the value (String for decimals, big.Int.MarshalText for integers),
-// then runs a nested json.Marshal to quote it, and the outer encoder scans and copies those bytes
-// again. Writing String() as a string token skips the nested encoder and intermediate slice. These
-// formatters produce identical numeric text, so the JSON bytes are unchanged.
+// Each type's MarshalJSON formats the value into heap-allocated buffers/strings, then runs a nested
+// json.Marshal to quote it, and the outer encoder scans and copies those bytes again. Formatting
+// the underlying big.Int directly into a stack scratch buffer and writing the quoted JSON value
+// skips both the nested encoder and the per-number string/slice allocations. These formatters
+// produce identical numeric text, so the JSON bytes are unchanged.
 //
-// BigDec is not registered: quote responses carry none, and the remaining endpoints that do (token
-// prices) have not been measured to need it. Reuse this value rather than rebuilding it per call:
-// json caches its per-type function lookups on it.
+// Reuse this value rather than rebuilding it per call: json caches its per-type function lookups on it.
 var JSONMarshalOptions = json.WithMarshalers(JSONMarshalers)
 
 // JSONMarshalers are the marshalers behind JSONMarshalOptions. Callers that register marshalers
 // of their own must join these into the same json.WithMarshalers option: a later WithMarshalers
 // replaces an earlier one instead of adding to it.
 var JSONMarshalers = json.JoinMarshalers(
-	stringNumberTo[sdkmath.LegacyDec](),
-	stringNumberTo[sdkmath.Int](),
+	marshalIntTo(),
+	marshalScaledDecTo(sdkmath.LegacyPrecision, func(v sdkmath.LegacyDec) *big.Int { return v.BigIntMut() }),
+	marshalScaledDecTo(cosmosmath.BigDecPrecision, func(v cosmosmath.BigDec) *big.Int { return v.BigIntMut() }),
 )
 
-// stringNumberTo encodes a non-nil value as a JSON string holding v.String(). A nil-backed value
-// (the zero struct) falls through to the type's own MarshalJSON, which owns its representation of
-// it (currently "0"; String would print "<nil>").
-func stringNumberTo[T interface {
-	IsNil() bool
-	String() string
-}]() *json.Marshalers {
-	return json.MarshalToFunc(func(enc *jsontext.Encoder, v T) error {
-		if v.IsNil() {
+// AppendQuotedInt appends v formatted as a quoted base-10 JSON string to dst without mutating bi.
+func AppendQuotedInt(dst []byte, bi *big.Int) []byte {
+	dst = append(dst, '"')
+	if bi.IsInt64() {
+		dst = strconv.AppendInt(dst, bi.Int64(), 10)
+	} else {
+		dst = bi.Append(dst, 10)
+	}
+	return append(dst, '"')
+}
+
+// AppendQuotedIntAsLegacyDec appends bi (an unscaled integer) formatted as a quoted 18-decimal-place
+// LegacyDec JSON string (e.g. "42.000000000000000000") without allocating a scaled big.Int.
+func AppendQuotedIntAsLegacyDec(dst []byte, bi *big.Int) []byte {
+	dst = append(dst, '"')
+	if bi.IsInt64() {
+		dst = strconv.AppendInt(dst, bi.Int64(), 10)
+	} else {
+		dst = bi.Append(dst, 10)
+	}
+	dst = append(dst, ".000000000000000000\""...)
+	return dst
+}
+
+// appendQuotedScaledDec appends the fixed-point representation of bi * 10^-precision as a quoted
+// JSON string to dst without mutating bi. Values fitting in int64 format with zero heap
+// allocations; larger values write through big.Int.Append into the stack scratch buffer,
+// avoiding the extra string and slice allocations of LegacyDec.String / BigDec.String.
+func appendQuotedScaledDec(dst []byte, bi *big.Int, precision int) []byte {
+	var rawBuf [384]byte
+	var raw []byte
+	if bi.IsInt64() {
+		raw = strconv.AppendInt(rawBuf[:0], bi.Int64(), 10)
+	} else {
+		raw = bi.Append(rawBuf[:0], 10)
+	}
+
+	dst = append(dst, '"')
+	if len(raw) > 0 && raw[0] == '-' {
+		dst = append(dst, '-')
+		raw = raw[1:]
+	}
+
+	if len(raw) <= precision {
+		dst = append(dst, '0', '.')
+		for range precision - len(raw) {
+			dst = append(dst, '0')
+		}
+		dst = append(dst, raw...)
+	} else {
+		split := len(raw) - precision
+		dst = append(dst, raw[:split]...)
+		dst = append(dst, '.')
+		dst = append(dst, raw[split:]...)
+	}
+
+	return append(dst, '"')
+}
+
+// marshalIntTo encodes a non-nil sdkmath.Int as a quoted JSON string directly from its big.Int.
+// A nil-backed value falls through to the type's own MarshalJSON ("0").
+func marshalIntTo() *json.Marshalers {
+	return json.MarshalToFunc(func(enc *jsontext.Encoder, v sdkmath.Int) error {
+		bi := v.BigIntMut()
+		if bi == nil {
 			return errors.ErrUnsupported // nothing written, so json falls back to the method
 		}
-		return enc.WriteToken(jsontext.String(v.String()))
+		var buf [128]byte
+		return enc.WriteValue(AppendQuotedInt(buf[:0], bi))
+	})
+}
+
+// marshalScaledDecTo encodes a non-nil fixed-precision decimal type directly from its underlying
+// big.Int without allocating intermediate strings or slices. A nil-backed value falls through to
+// the type's own MarshalJSON.
+func marshalScaledDecTo[T any](precision int, bigInt func(T) *big.Int) *json.Marshalers {
+	return json.MarshalToFunc(func(enc *jsontext.Encoder, v T) error {
+		bi := bigInt(v)
+		if bi == nil {
+			return errors.ErrUnsupported // nothing written, so json falls back to the method
+		}
+		var buf [448]byte
+		return enc.WriteValue(appendQuotedScaledDec(buf[:0], bi, precision))
 	})
 }
 

@@ -1,6 +1,7 @@
 package usecase
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"cosmossdk.io/math"
 	wasmtypes "github.com/CosmWasm/wasmd/x/wasm/types"
@@ -26,6 +28,7 @@ import (
 
 	sdk "github.com/cosmos/cosmos-sdk/types"
 	v1beta1 "github.com/osmosis-labs/sqs/pkg/api/v1beta1"
+	api "github.com/osmosis-labs/sqs/pkg/api/v1beta1/pools"
 
 	sqspassthroughdomain "github.com/osmosis-labs/osmosis/v31/ingest/types/passthroughdomain"
 	"github.com/osmosis-labs/sqs/domain"
@@ -356,31 +359,6 @@ func (p *poolsUseCase) getTicksAndSetTickModelIfConcentrated(pool ingesttypes.Po
 	return nil
 }
 
-// getPoolsSortFuncs is a map of available sort functions for getPools function.
-var getPoolsSortFuncs = map[string]func(a, b ingesttypes.PoolI, desc bool) bool{
-	"id": func(a, b ingesttypes.PoolI, desc bool) bool {
-		if desc {
-			return a.GetId() > b.GetId()
-		}
-		return a.GetId() < b.GetId()
-	},
-	"totalFiatValueLocked": func(a, b ingesttypes.PoolI, desc bool) bool {
-		aCap, bCap := liquidityCapOrZero(a), liquidityCapOrZero(b)
-		if desc {
-			return aCap.GT(bCap)
-		}
-		return aCap.LT(bCap)
-	},
-	"market.feesSpent7dUsd":  sortByPassthroughData(feesDataField(func(f sqspassthroughdomain.PoolFee) float64 { return f.FeesSpent7d })),
-	"market.feesSpent24hUsd": sortByPassthroughData(feesDataField(func(f sqspassthroughdomain.PoolFee) float64 { return f.FeesSpent24h })),
-	"market.volume7dUsd":     sortByPassthroughData(feesDataField(func(f sqspassthroughdomain.PoolFee) float64 { return f.Volume7d })),
-	"market.volume24hUsd":    sortByPassthroughData(feesDataField(func(f sqspassthroughdomain.PoolFee) float64 { return f.Volume24h })),
-	"incentives.aprBreakdown.total.upper": sortByPassthroughData(func(pool ingesttypes.PoolI) (float64, bool) {
-		aprData := pool.GetAPRData()
-		return aprData.TotalAPR.Upper, aprData.IsError
-	}),
-}
-
 // liquidityCapOrZero returns the pool's liquidity capitalization, or zero for a pool that
 // has none yet. A nil capitalization cannot be compared.
 func liquidityCapOrZero(pool ingesttypes.PoolI) osmomath.Int {
@@ -388,42 +366,6 @@ func liquidityCapOrZero(pool ingesttypes.PoolI) osmomath.Int {
 		return liquidityCap
 	}
 	return osmomath.ZeroInt()
-}
-
-// sortByPassthroughData returns a sort function over a field of the passthrough (Numia) data,
-// given as the field value and whether the pool's data failed to load.
-// Pools whose data failed to load sort last in either direction, since their zero values
-// are unknown rather than zero. Ties fall back to liquidity cap, so the order stays
-// meaningful when no pool has the data (e.g. the passthrough source is down).
-func sortByPassthroughData(field func(ingesttypes.PoolI) (value float64, isError bool)) func(a, b ingesttypes.PoolI, desc bool) bool {
-	return func(a, b ingesttypes.PoolI, desc bool) bool {
-		aValue, aIsError := field(a)
-		bValue, bIsError := field(b)
-		if aIsError != bIsError {
-			return bIsError
-		}
-
-		if !aIsError && aValue != bValue {
-			if desc {
-				return aValue > bValue
-			}
-			return aValue < bValue
-		}
-
-		aCap, bCap := a.GetLiquidityCap(), b.GetLiquidityCap()
-		if aCap.IsNil() || bCap.IsNil() {
-			return bCap.IsNil() && !aCap.IsNil()
-		}
-		return aCap.GT(bCap)
-	}
-}
-
-// feesDataField adapts a fee data field for sortByPassthroughData.
-func feesDataField(field func(sqspassthroughdomain.PoolFee) float64) func(ingesttypes.PoolI) (float64, bool) {
-	return func(pool ingesttypes.PoolI) (float64, bool) {
-		feesData := pool.GetFeesData()
-		return field(feesData.PoolFee), feesData.IsError
-	}
 }
 
 func uint64Set(ids []uint64) map[uint64]struct{} {
@@ -434,14 +376,27 @@ func uint64Set(ids []uint64) map[uint64]struct{} {
 	return set
 }
 
-func filterPools(pools []ingesttypes.PoolI, keep func(ingesttypes.PoolI) bool) []ingesttypes.PoolI {
-	filtered := make([]ingesttypes.PoolI, 0, len(pools))
+func filterPoolsInPlace(pools []ingesttypes.PoolI, keep func(ingesttypes.PoolI) bool) []ingesttypes.PoolI {
+	n := 0
 	for _, pool := range pools {
 		if keep(pool) {
-			filtered = append(filtered, pool)
+			pools[n] = pool
+			n++
 		}
 	}
-	return filtered
+	clear(pools[n:])
+	return pools[:n]
+}
+
+// filterPoolsMatching collects pools matching keep into a new slice without modifying pools.
+func filterPoolsMatching(pools []ingesttypes.PoolI, keep func(ingesttypes.PoolI) bool) []ingesttypes.PoolI {
+	var matched []ingesttypes.PoolI
+	for _, pool := range pools {
+		if keep(pool) {
+			matched = append(matched, pool)
+		}
+	}
+	return matched
 }
 
 func paginatePools(pools []ingesttypes.PoolI, p *v1beta1.PaginationRequest) []ingesttypes.PoolI {
@@ -477,12 +432,17 @@ func paginatePools(pools []ingesttypes.PoolI, p *v1beta1.PaginationRequest) []in
 // If the search is a number, it will be matched against the pool ID.
 // If the search is a string, it will be matched against the pool denoms.
 var filterExactMatchSearch = func(tokenMetadataHolder TokenMetadataHolder, search string) func(pool ingesttypes.PoolI) bool {
-	return func(pool ingesttypes.PoolI) bool {
-		var coinDenoms []string
+	if id, err := strconv.ParseUint(search, 10, 64); err == nil {
+		return func(pool ingesttypes.PoolI) bool {
+			return pool.GetId() == id
+		}
+	}
 
+	return func(pool ingesttypes.PoolI) bool {
+		sqsModel := pool.GetSQSPoolModel()
 		var denoms []string
-		if pool.GetSQSPoolModel().CosmWasmPoolModel != nil {
-			denoms = pool.GetPoolDenoms()
+		if sqsModel.CosmWasmPoolModel != nil {
+			denoms = sqsModel.PoolDenoms
 		} else {
 			denoms = pool.GetUnderlyingPool().GetPoolDenoms(sdk.Context{})
 		}
@@ -492,15 +452,9 @@ var filterExactMatchSearch = func(tokenMetadataHolder TokenMetadataHolder, searc
 			if err != nil {
 				continue
 			}
-			coinDenoms = append(coinDenoms, token.HumanDenom, token.CoinMinimalDenom)
-		}
-
-		if id, err := strconv.ParseUint(search, 10, 64); err == nil {
-			return pool.GetId() == id
-		}
-
-		if slices.Contains(coinDenoms, search) {
-			return true
+			if token.HumanDenom == search || token.CoinMinimalDenom == search {
+				return true
+			}
 		}
 
 		return false
@@ -509,11 +463,9 @@ var filterExactMatchSearch = func(tokenMetadataHolder TokenMetadataHolder, searc
 
 // filterPartialMatchSearch filters pools by partial match search.
 var filterPartialMatchSearch = func(tokenMetadataHolder TokenMetadataHolder, search string) func(pool ingesttypes.PoolI) bool {
-	return func(pool ingesttypes.PoolI) bool {
-		var humanDenoms []string
-		var poolNameByDenom string
-		var coinnames []string
+	normalizedSearch := strings.ReplaceAll(strings.ToLower(search), " ", "")
 
+	return func(pool ingesttypes.PoolI) bool {
 		var denoms []string
 		if pool.GetSQSPoolModel().CosmWasmPoolModel != nil {
 			denoms = pool.GetPoolDenoms()
@@ -521,30 +473,294 @@ var filterPartialMatchSearch = func(tokenMetadataHolder TokenMetadataHolder, sea
 			denoms = pool.GetUnderlyingPool().GetPoolDenoms(sdk.Context{})
 		}
 
+		var nameBuilder strings.Builder
 		for _, denom := range denoms {
 			token, err := tokenMetadataHolder.GetMetadataByChainDenom(denom)
 			if err != nil {
 				continue
 			}
-			coinnames = append(coinnames, token.Name)
-			humanDenoms = append(humanDenoms, token.HumanDenom)
-		}
-
-		poolNameByDenom = strings.Join(humanDenoms, "/")
-
-		search = strings.ReplaceAll(strings.ToLower(search), " ", "")
-
-		if strings.Contains(strings.ToLower(poolNameByDenom), search) {
-			return true
-		}
-
-		for _, coinName := range coinnames {
-			if strings.Contains(strings.ToLower(coinName), search) {
+			if strings.Contains(strings.ToLower(token.Name), normalizedSearch) {
 				return true
 			}
+			if nameBuilder.Len() > 0 {
+				nameBuilder.WriteByte('/')
+			}
+			nameBuilder.WriteString(strings.ToLower(token.HumanDenom))
 		}
 
-		return false
+		return strings.Contains(nameBuilder.String(), normalizedSearch)
+	}
+}
+
+type mapSnapshotFetcher[K comparable, V any] interface {
+	GetSnapshot() (map[K]V, time.Time, bool, error)
+}
+
+// incentivesSnapshot holds a per-request read-only view of APR and fee data fetched once per
+// GetPools call, avoiding per-pool RLock acquisitions, ErrKeyNotFound fmt.Errorf allocations,
+// and shared PoolWrapper mutations on read requests.
+type incentivesSnapshot struct {
+	aprEnabled       bool
+	aprMap           map[uint64]sqspassthroughdomain.PoolAPR
+	aprIsStale       bool
+	aprIsError       bool
+	aprFallback      datafetchers.MapFetcher[uint64, sqspassthroughdomain.PoolAPR]
+	aprFallbackCache map[uint64]sqspassthroughdomain.PoolAPRDataStatusWrap
+	aprUnavailable   bool
+
+	feesEnabled       bool
+	feesMap           map[uint64]sqspassthroughdomain.PoolFee
+	feesIsStale       bool
+	feesIsError       bool
+	feesFallback      datafetchers.MapFetcher[uint64, sqspassthroughdomain.PoolFee]
+	feesFallbackCache map[uint64]sqspassthroughdomain.PoolFeesDataStatusWrap
+	feesUnavailable   bool
+
+	logger log.Logger
+}
+
+func sortNeedsIncentives(sortReq *v1beta1.SortRequest) (needAPR, needFees bool) {
+	if sortReq == nil {
+		return false, false
+	}
+	for _, f := range sortReq.Fields {
+		switch f.Field {
+		case "incentives.aprBreakdown.total.upper":
+			needAPR = true
+		case "market.feesSpent7dUsd", "market.feesSpent24hUsd", "market.volume7dUsd", "market.volume24hUsd":
+			needFees = true
+		}
+	}
+	return needAPR, needFees
+}
+
+func (p *poolsUseCase) newIncentivesSnapshot(needAPR, needFees bool) incentivesSnapshot {
+	snap := incentivesSnapshot{
+		aprEnabled:  needAPR,
+		feesEnabled: needFees,
+		logger:      p.logger,
+	}
+
+	if needAPR {
+		if p.aprPrefetcher == nil {
+			p.logger.Error("failed to get APR data: aprPrefetcher not set")
+			snap.aprUnavailable = true
+		} else if sf, ok := p.aprPrefetcher.(mapSnapshotFetcher[uint64, sqspassthroughdomain.PoolAPR]); ok {
+			m, _, isStale, err := sf.GetSnapshot()
+			snap.aprMap = m
+			snap.aprIsStale = isStale
+			if err != nil {
+				p.logger.Error("failed to get APR data", zap.Error(err))
+				snap.aprIsError = true
+			}
+		} else {
+			snap.aprFallback = p.aprPrefetcher
+		}
+	}
+
+	if needFees {
+		if p.poolFeesPrefetcher == nil {
+			p.logger.Error("failed to get pool fee data: poolFeesPrefetcher not set")
+			snap.feesUnavailable = true
+		} else if sf, ok := p.poolFeesPrefetcher.(mapSnapshotFetcher[uint64, sqspassthroughdomain.PoolFee]); ok {
+			m, _, isStale, err := sf.GetSnapshot()
+			snap.feesMap = m
+			snap.feesIsStale = isStale
+			if err != nil {
+				p.logger.Error("failed to get pool fee data", zap.Error(err))
+				snap.feesIsError = true
+			}
+		} else {
+			snap.feesFallback = p.poolFeesPrefetcher
+		}
+	}
+
+	return snap
+}
+
+func (s *incentivesSnapshot) getAPR(pool ingesttypes.PoolI) sqspassthroughdomain.PoolAPRDataStatusWrap {
+	if !s.aprEnabled || s.aprUnavailable {
+		return pool.GetAPRData()
+	}
+	poolID := pool.GetId()
+	if s.aprFallback != nil {
+		if s.aprFallbackCache == nil {
+			s.aprFallbackCache = make(map[uint64]sqspassthroughdomain.PoolAPRDataStatusWrap)
+		} else if cached, ok := s.aprFallbackCache[poolID]; ok {
+			return cached
+		}
+		data, _, isStale, err := s.aprFallback.GetByKey(poolID)
+		isErr := err != nil && !errors.Is(err, datafetchers.ErrKeyNotFound)
+		if isErr {
+			s.logger.Error("failed to get APR data", zap.Uint64("poolID", poolID), zap.Error(err))
+		}
+		res := sqspassthroughdomain.PoolAPRDataStatusWrap{
+			PoolAPR: data,
+			IsStale: isStale,
+			IsError: isErr,
+		}
+		s.aprFallbackCache[poolID] = res
+		return res
+	}
+	var data sqspassthroughdomain.PoolAPR
+	if !s.aprIsError && s.aprMap != nil {
+		data = s.aprMap[poolID]
+	}
+	return sqspassthroughdomain.PoolAPRDataStatusWrap{
+		PoolAPR: data,
+		IsStale: s.aprIsStale,
+		IsError: s.aprIsError,
+	}
+}
+
+func (s *incentivesSnapshot) getFees(pool ingesttypes.PoolI) sqspassthroughdomain.PoolFeesDataStatusWrap {
+	if !s.feesEnabled || s.feesUnavailable {
+		return pool.GetFeesData()
+	}
+	poolID := pool.GetId()
+	if s.feesFallback != nil {
+		if s.feesFallbackCache == nil {
+			s.feesFallbackCache = make(map[uint64]sqspassthroughdomain.PoolFeesDataStatusWrap)
+		} else if cached, ok := s.feesFallbackCache[poolID]; ok {
+			return cached
+		}
+		data, _, isStale, err := s.feesFallback.GetByKey(poolID)
+		isErr := err != nil && !errors.Is(err, datafetchers.ErrKeyNotFound)
+		if isErr {
+			s.logger.Error("failed to get pool fee data", zap.Uint64("poolID", poolID), zap.Error(err))
+		}
+		res := sqspassthroughdomain.PoolFeesDataStatusWrap{
+			PoolFee: data,
+			IsStale: isStale,
+			IsError: isErr,
+		}
+		s.feesFallbackCache[poolID] = res
+		return res
+	}
+	var data sqspassthroughdomain.PoolFee
+	if !s.feesIsError && s.feesMap != nil {
+		data = s.feesMap[poolID]
+	}
+	return sqspassthroughdomain.PoolFeesDataStatusWrap{
+		PoolFee: data,
+		IsStale: s.feesIsStale,
+		IsError: s.feesIsError,
+	}
+}
+
+// poolWithIncentives is a lightweight per-request view that pairs a stored pool with
+// request-scoped APR and fees data without mutating the shared PoolWrapper.
+type poolWithIncentives struct {
+	ingesttypes.PoolI
+	aprData  sqspassthroughdomain.PoolAPRDataStatusWrap
+	feesData sqspassthroughdomain.PoolFeesDataStatusWrap
+}
+
+func (p *poolWithIncentives) Unwrap() ingesttypes.PoolI {
+	return p.PoolI
+}
+
+func (p *poolWithIncentives) GetAPRData() sqspassthroughdomain.PoolAPRDataStatusWrap {
+	return p.aprData
+}
+
+func (p *poolWithIncentives) SetAPRData(aprData sqspassthroughdomain.PoolAPRDataStatusWrap) {
+	p.aprData = aprData
+}
+
+func (p *poolWithIncentives) GetFeesData() sqspassthroughdomain.PoolFeesDataStatusWrap {
+	return p.feesData
+}
+
+func (p *poolWithIncentives) SetFeesData(feesData sqspassthroughdomain.PoolFeesDataStatusWrap) {
+	p.feesData = feesData
+}
+
+func (p *poolWithIncentives) Incentive() api.IncentiveType {
+	return ingesttypes.IncentiveFromAPR(p.aprData)
+}
+
+func (p *poolWithIncentives) GetOrBuildCoreJSON(build func(chainModel poolmanagertypes.PoolI, sqsModel ingesttypes.SQSPool) ([]byte, error)) ([]byte, error) {
+	if provider, ok := p.PoolI.(ingesttypes.CoreJSONProvider); ok {
+		return provider.GetOrBuildCoreJSON(build)
+	}
+	return build(p.PoolI.GetUnderlyingPool(), p.PoolI.GetSQSPoolModel())
+}
+
+func compareLiquidityCapDesc(a, b ingesttypes.PoolI) int {
+	aCap, bCap := a.GetLiquidityCap(), b.GetLiquidityCap()
+	if aCap.IsNil() || bCap.IsNil() {
+		if aCap.IsNil() == bCap.IsNil() {
+			return 0
+		}
+		if bCap.IsNil() {
+			return -1
+		}
+		return 1
+	}
+	return bCap.BigIntMut().Cmp(aCap.BigIntMut())
+}
+
+func comparePassthroughField(aVal float64, aErr bool, bVal float64, bErr bool, desc bool, a, b ingesttypes.PoolI) int {
+	if aErr != bErr {
+		if bErr {
+			return -1
+		}
+		return 1
+	}
+	if !aErr && aVal != bVal {
+		if desc {
+			return cmp.Compare(bVal, aVal)
+		}
+		return cmp.Compare(aVal, bVal)
+	}
+	return compareLiquidityCapDesc(a, b)
+}
+
+func buildPoolSortComparator(field string, desc bool, inc *incentivesSnapshot) (func(a, b ingesttypes.PoolI) int, bool) {
+	switch field {
+	case "id":
+		return func(a, b ingesttypes.PoolI) int {
+			if desc {
+				return cmp.Compare(b.GetId(), a.GetId())
+			}
+			return cmp.Compare(a.GetId(), b.GetId())
+		}, true
+	case "totalFiatValueLocked":
+		return func(a, b ingesttypes.PoolI) int {
+			aCap, bCap := liquidityCapOrZero(a), liquidityCapOrZero(b)
+			if desc {
+				return bCap.BigIntMut().Cmp(aCap.BigIntMut())
+			}
+			return aCap.BigIntMut().Cmp(bCap.BigIntMut())
+		}, true
+	case "market.feesSpent7dUsd":
+		return func(a, b ingesttypes.PoolI) int {
+			af, bf := inc.getFees(a), inc.getFees(b)
+			return comparePassthroughField(af.FeesSpent7d, af.IsError, bf.FeesSpent7d, bf.IsError, desc, a, b)
+		}, true
+	case "market.feesSpent24hUsd":
+		return func(a, b ingesttypes.PoolI) int {
+			af, bf := inc.getFees(a), inc.getFees(b)
+			return comparePassthroughField(af.FeesSpent24h, af.IsError, bf.FeesSpent24h, bf.IsError, desc, a, b)
+		}, true
+	case "market.volume7dUsd":
+		return func(a, b ingesttypes.PoolI) int {
+			af, bf := inc.getFees(a), inc.getFees(b)
+			return comparePassthroughField(af.Volume7d, af.IsError, bf.Volume7d, bf.IsError, desc, a, b)
+		}, true
+	case "market.volume24hUsd":
+		return func(a, b ingesttypes.PoolI) int {
+			af, bf := inc.getFees(a), inc.getFees(b)
+			return comparePassthroughField(af.Volume24h, af.IsError, bf.Volume24h, bf.IsError, desc, a, b)
+		}, true
+	case "incentives.aprBreakdown.total.upper":
+		return func(a, b ingesttypes.PoolI) int {
+			aa, ba := inc.getAPR(a), inc.getAPR(b)
+			return comparePassthroughField(aa.TotalAPR.Upper, aa.IsError, ba.TotalAPR.Upper, ba.IsError, desc, a, b)
+		}, true
+	default:
+		return nil, false
 	}
 }
 
@@ -555,76 +771,88 @@ func (p *poolsUseCase) GetPools(opts ...domain.PoolsOption) ([]ingesttypes.PoolI
 		opt(&options)
 	}
 
+	f := options.Filter
+
 	// If pool ID filter is empty, return empty result
-	if options.Filter != nil && options.Filter.PoolId != nil && len(options.Filter.PoolId) == 0 {
+	if f != nil && f.PoolId != nil && len(f.PoolId) == 0 {
 		return nil, 0, nil
 	}
 
-	// When it's only the filter by pool ID and no other filters are applied
-	// we can optimize the query by fetching only the pools with the given IDs.
-	if f := options.Filter; f != nil && len(opts) == 1 && len(f.PoolId) > 0 &&
-		len(f.PoolIdNotIn) == 0 && len(f.Type) == 0 && len(f.Incentive) == 0 &&
-		f.MinLiquidityCap == 0 && !f.WithMarketIncentives && len(f.Denom) == 0 &&
-		len(f.Search) == 0 {
-		var pools []ingesttypes.PoolI
-		for _, poolID := range f.PoolId {
-			pool, err := p.GetPool(poolID)
-			if err == nil {
+	// Fetch pools: whenever PoolId filter is non-empty, look up only those IDs directly instead of
+	// copying and scanning the entire pool map.
+	var pools []ingesttypes.PoolI
+	if f != nil && len(f.PoolId) > 0 {
+		pools = make([]ingesttypes.PoolI, 0, len(f.PoolId))
+		if len(f.PoolId) == 1 {
+			if pool, err := p.GetPool(f.PoolId[0]); err == nil {
+				pools = append(pools, pool)
+			}
+		} else {
+			seen := make(map[uint64]struct{}, len(f.PoolId))
+			for _, poolID := range f.PoolId {
+				if _, dup := seen[poolID]; dup {
+					continue
+				}
+				seen[poolID] = struct{}{}
+				if pool, err := p.GetPool(poolID); err == nil {
+					pools = append(pools, pool)
+				}
+			}
+		}
+		// Fast path when no other filters, sorting, pagination, or incentives are requested.
+		if len(f.PoolIdNotIn) == 0 && len(f.Type) == 0 && len(f.Incentive) == 0 &&
+			f.MinLiquidityCap == 0 && !f.WithMarketIncentives && len(f.Denom) == 0 &&
+			len(f.Search) == 0 && options.Pagination == nil && options.Sort == nil {
+			return pools, uint64(len(pools)), nil
+		}
+	} else {
+		poolMap, err := p.pools.Load()
+		if err == nil {
+			pools = make([]ingesttypes.PoolI, 0, len(poolMap))
+			for _, pool := range poolMap {
 				pools = append(pools, pool)
 			}
 		}
-		return pools, uint64(len(pools)), nil
 	}
 
-	poolMap, err := p.pools.Load()
-	var pools []ingesttypes.PoolI
-	if err == nil {
-		pools = make([]ingesttypes.PoolI, 0, len(poolMap))
-		for _, pool := range poolMap {
-			pools = append(pools, pool)
-		}
-	}
-
-	if f := options.Filter; f != nil {
-		if len(f.PoolId) > 0 {
-			allowed := uint64Set(f.PoolId)
-			pools = filterPools(pools, func(pool ingesttypes.PoolI) bool {
-				_, ok := allowed[pool.GetId()]
-				return ok
-			})
-		}
+	if f != nil {
 		if len(f.PoolIdNotIn) > 0 {
 			excluded := uint64Set(f.PoolIdNotIn)
-			pools = filterPools(pools, func(pool ingesttypes.PoolI) bool {
+			pools = filterPoolsInPlace(pools, func(pool ingesttypes.PoolI) bool {
 				_, ok := excluded[pool.GetId()]
 				return !ok
 			})
 		}
 		if len(f.Type) > 0 {
 			allowedTypes := uint64Set(f.Type)
-			pools = filterPools(pools, func(pool ingesttypes.PoolI) bool {
+			pools = filterPoolsInPlace(pools, func(pool ingesttypes.PoolI) bool {
 				_, ok := allowedTypes[uint64(pool.GetType())]
 				return ok
 			})
 		}
 		if f.MinLiquidityCap > 0 {
-			pools = filterPools(pools, func(pool ingesttypes.PoolI) bool {
+			pools = filterPoolsInPlace(pools, func(pool ingesttypes.PoolI) bool {
 				// A pool with no capitalization yet counts as zero, and one above the uint64
 				// range as the largest value; Uint64 panics on both.
 				return sqsosmomath.SafeUint64(pool.GetLiquidityCap()) >= f.MinLiquidityCap
 			})
 		}
 		if len(f.Denom) > 0 {
-			pools = filterPools(pools, func(pool ingesttypes.PoolI) bool {
-				poolDenoms := pool.GetPoolDenoms()
-				for _, denom := range f.Denom {
-					denom = strings.ToLower(denom)
-					for _, poolDenom := range poolDenoms {
-						token, err := p.tokenMetadataHolder.GetMetadataByChainDenom(poolDenom)
-						if err != nil {
-							continue
-						}
-						if denom == strings.ToLower(token.HumanDenom) || denom == strings.ToLower(token.CoinMinimalDenom) {
+			lowerDenoms := make([]string, len(f.Denom))
+			for i, d := range f.Denom {
+				lowerDenoms[i] = strings.ToLower(d)
+			}
+			pools = filterPoolsInPlace(pools, func(pool ingesttypes.PoolI) bool {
+				poolDenoms := pool.GetSQSPoolModel().PoolDenoms
+				for _, poolDenom := range poolDenoms {
+					token, err := p.tokenMetadataHolder.GetMetadataByChainDenom(poolDenom)
+					if err != nil {
+						continue
+					}
+					humanLower := strings.ToLower(token.HumanDenom)
+					minLower := strings.ToLower(token.CoinMinimalDenom)
+					for _, denom := range lowerDenoms {
+						if denom == humanLower || denom == minLower {
 							return true
 						}
 					}
@@ -634,37 +862,34 @@ func (p *poolsUseCase) GetPools(opts ...domain.PoolsOption) ([]ingesttypes.PoolI
 		}
 	}
 
-	// Set APR and fees data if configured (used by incentive filter and sort options below).
-	for _, pool := range pools {
-		p.setPoolAPRAndFeeDataIfConfigured(pool, options)
-	}
+	attachIncentives := f != nil && f.WithMarketIncentives
+	sortNeedsAPR, sortNeedsFees := sortNeedsIncentives(options.Sort)
+	needAPR := attachIncentives || (f != nil && len(f.Incentive) > 0) || sortNeedsAPR
+	needFees := attachIncentives || sortNeedsFees
+	incSnap := p.newIncentivesSnapshot(needAPR, needFees)
 
-	// Filter by pool incentive type.
-	// This filter is intentionally placed after setting APR and fee data
-	// to ensure that the APR and fee data is set required for this filter.
-	if f := options.Filter; f != nil && len(f.Incentive) > 0 {
-		pools = filterPools(pools, func(pool ingesttypes.PoolI) bool {
-			return slices.Contains(f.Incentive, pool.Incentive())
+	// Filter by pool incentive type using the per-request snapshot without mutating shared pools.
+	if f != nil && len(f.Incentive) > 0 {
+		pools = filterPoolsInPlace(pools, func(pool ingesttypes.PoolI) bool {
+			return slices.Contains(f.Incentive, ingesttypes.IncentiveFromAPR(incSnap.getAPR(pool)))
 		})
 	}
 
-	if f := options.Filter; f != nil && len(f.Search) > 0 {
-		if exact := filterPools(pools, filterExactMatchSearch(p.tokenMetadataHolder, f.Search)); len(exact) > 0 {
+	if f != nil && len(f.Search) > 0 {
+		if exact := filterPoolsMatching(pools, filterExactMatchSearch(p.tokenMetadataHolder, f.Search)); len(exact) > 0 {
 			pools = exact
 		} else {
-			pools = filterPools(pools, filterPartialMatchSearch(p.tokenMetadataHolder, f.Search))
+			pools = filterPoolsInPlace(pools, filterPartialMatchSearch(p.tokenMetadataHolder, f.Search))
 		}
 	}
 
-	// Sorting options for pool results
-	var sortopts []func(ingesttypes.PoolI, ingesttypes.PoolI) bool
+	// Sorting options for pool results using 3-way comparators (single evaluation per pair).
+	var comparators []func(ingesttypes.PoolI, ingesttypes.PoolI) int
 	if sortReq := options.Sort; sortReq != nil {
+		comparators = make([]func(ingesttypes.PoolI, ingesttypes.PoolI) int, 0, len(sortReq.Fields)+1)
 		for _, v := range sortReq.Fields {
-			if sortFunc, ok := getPoolsSortFuncs[v.Field]; ok {
-				desc := v.Direction == v1beta1.SortDirection_DESCENDING
-				sortopts = append(sortopts, func(a, b ingesttypes.PoolI) bool {
-					return sortFunc(a, b, desc)
-				})
+			if cmpFn, ok := buildPoolSortComparator(v.Field, v.Direction == v1beta1.SortDirection_DESCENDING, &incSnap); ok {
+				comparators = append(comparators, cmpFn)
 			}
 		}
 	}
@@ -672,26 +897,42 @@ func (p *poolsUseCase) GetPools(opts ...domain.PoolsOption) ([]ingesttypes.PoolI
 	// between requests. Pool ID breaks every tie left by the requested sort, so that
 	// consecutive pages neither repeat nor skip pools.
 	if options.Pagination != nil {
-		sortopts = append(sortopts, func(a, b ingesttypes.PoolI) bool {
-			return a.GetId() < b.GetId()
+		comparators = append(comparators, func(a, b ingesttypes.PoolI) int {
+			return cmp.Compare(a.GetId(), b.GetId())
 		})
 	}
-	if len(sortopts) > 0 {
-		sort.Slice(pools, func(i, j int) bool {
-			for _, criterion := range sortopts {
-				if criterion(pools[i], pools[j]) {
-					return true
-				}
-				if criterion(pools[j], pools[i]) {
-					return false
+	if len(comparators) == 1 {
+		slices.SortFunc(pools, comparators[0])
+	} else if len(comparators) > 1 {
+		slices.SortFunc(pools, func(a, b ingesttypes.PoolI) int {
+			for _, c := range comparators {
+				if d := c(a, b); d != 0 {
+					return d
 				}
 			}
-			return false
+			return 0
 		})
 	}
 
 	totalCount := uint64(len(pools))
-	return paginatePools(pools, options.Pagination), totalCount, nil
+	page := paginatePools(pools, options.Pagination)
+
+	// Attach per-request APR and fee data only to the returned page without mutating stored pools.
+	if attachIncentives && (!incSnap.aprUnavailable || !incSnap.feesUnavailable) && len(page) > 0 {
+		wrapped := make([]poolWithIncentives, len(page))
+		result := make([]ingesttypes.PoolI, len(page))
+		for i, pool := range page {
+			wrapped[i] = poolWithIncentives{
+				PoolI:    pool,
+				aprData:  incSnap.getAPR(pool),
+				feesData: incSnap.getFees(pool),
+			}
+			result[i] = &wrapped[i]
+		}
+		page = result
+	}
+
+	return page, totalCount, nil
 }
 
 // StorePools implements mvc.PoolsUsecase.
@@ -992,16 +1233,13 @@ func (p *poolsUseCase) GetAllCanonicalOrderbookPoolIDs() ([]domain.CanonicalOrde
 		}
 
 		// split base and quote denom
-		denoms := strings.Split(baseQuoteKey, baseQuoteKeySeparator)
-		if len(denoms) != 2 {
+		baseDenom, quoteDenom, ok := strings.Cut(baseQuoteKey, baseQuoteKeySeparator)
+		if !ok || strings.Contains(quoteDenom, baseQuoteKeySeparator) {
 			err = domain.FailSplitCanonicalOrderBookKeyError{
 				BaseQuoteKey: baseQuoteKey,
 			}
 			return false
 		}
-
-		baseDenom := denoms[0]
-		quoteDenom := denoms[1]
 
 		// Cast value to orderBookEntry
 		topLiquidityOrderBook, ok := value.(orderBookEntry)
@@ -1144,53 +1382,6 @@ func calcExitPool(ctx sdk.Context, pool gammtypes.CFMMPoolI, exitingSharesIn osm
 	}
 
 	return exitedCoins, nil
-}
-
-// setPoolAPRAndFeeDataIfConfigured sets the APR and fee data for the pool if the options are configured.
-// No-op otherwise.
-// Logs an error if fails to get APR or pool fee data.
-// A pool missing from successfully fetched data is not marked as an error, since the source
-// simply has no data for it; only a failed fetch is.
-// The input pool parameter is mutated.
-// The input options parameter is used to determine whether to set APR and fee data.
-func (p *poolsUseCase) setPoolAPRAndFeeDataIfConfigured(pool ingesttypes.PoolI, options domain.PoolsOptions) {
-	if options.Filter != nil && options.Filter.WithMarketIncentives {
-		poolID := pool.GetId()
-
-		if p.aprPrefetcher == nil {
-			p.logger.Error("failed to get APR data: aprPrefetcher not set", zap.Uint64("poolID", poolID))
-			return
-		}
-
-		// Get APR data
-		poolAPRData, _, isStale, err := p.aprPrefetcher.GetByKey(poolID)
-		if err != nil && !errors.Is(err, datafetchers.ErrKeyNotFound) {
-			// Log error if fails to get APR data. A pool the source has no data for is not
-			// an error, and logging it would write a line per such pool on every request.
-			p.logger.Error("failed to get APR data", zap.Uint64("poolID", poolID), zap.Error(err))
-		}
-
-		// Set APR data
-		pool.SetAPRData(sqspassthroughdomain.PoolAPRDataStatusWrap{
-			PoolAPR: poolAPRData,
-			IsStale: isStale,
-			IsError: err != nil && !errors.Is(err, datafetchers.ErrKeyNotFound),
-		})
-
-		// Get pool fee data
-		poolFeeData, _, isStale, err := p.poolFeesPrefetcher.GetByKey(poolID)
-		if err != nil && !errors.Is(err, datafetchers.ErrKeyNotFound) {
-			// Log error if fails to get pool fee data
-			p.logger.Error("failed to get pool fee data", zap.Uint64("poolID", poolID), zap.Error(err))
-		}
-
-		// Set pool fee data
-		pool.SetFeesData(sqspassthroughdomain.PoolFeesDataStatusWrap{
-			PoolFee: poolFeeData,
-			IsStale: isStale,
-			IsError: err != nil && !errors.Is(err, datafetchers.ErrKeyNotFound),
-		})
-	}
 }
 
 // formatBaseQuoteDenom formats the base and quote denom into a single string with a separator.

@@ -3,7 +3,7 @@ package usecase_test
 import (
 	"context"
 	"fmt"
-	"sort"
+	"slices"
 	"testing"
 	"time"
 
@@ -1319,8 +1319,9 @@ func (s *PoolsUsecaseTestSuite) TestGetPoolsSortByFeesData() {
 	}
 
 	sortIDs := func(pools []ingesttypes.PoolI, desc bool) []uint64 {
-		sortFunc := usecase.GetPoolsSortFuncs["market.volume24hUsd"]
-		sort.Slice(pools, func(i, j int) bool { return sortFunc(pools[i], pools[j], desc) })
+		cmpFn, ok := usecase.BuildPoolSortComparator("market.volume24hUsd", desc)
+		s.Require().True(ok)
+		slices.SortFunc(pools, cmpFn)
 
 		ids := make([]uint64, 0, len(pools))
 		for _, pool := range pools {
@@ -1353,6 +1354,15 @@ func (s *PoolsUsecaseTestSuite) TestGetPoolsSortByFeesData() {
 			desc:   true,
 			expIDs: []uint64{2, 3, 1},
 		},
+		{
+			name: "nil liquidity cap tiebreak sorts after non-nil cap",
+			pools: []ingesttypes.PoolI{
+				&mocks.MockRoutablePool{ID: 1, FeesData: sqspassthroughdomain.PoolFeesDataStatusWrap{IsError: true}},
+				newPool(2, 0, true, 50),
+			},
+			desc:   true,
+			expIDs: []uint64{2, 1},
+		},
 	}
 
 	for _, tt := range tests {
@@ -1371,16 +1381,16 @@ func (s *PoolsUsecaseTestSuite) TestGetPoolsSortByFeesData() {
 		}
 		pools := []ingesttypes.PoolI{newAPRPool(1, 0, true, 900), newAPRPool(2, 5, false, 1), newAPRPool(3, 0, true, 950)}
 
-		sortFunc := usecase.GetPoolsSortFuncs["incentives.aprBreakdown.total.upper"]
-		sort.Slice(pools, func(i, j int) bool { return sortFunc(pools[i], pools[j], true) })
+		cmpFn, ok := usecase.BuildPoolSortComparator("incentives.aprBreakdown.total.upper", true)
+		s.Require().True(ok)
+		slices.SortFunc(pools, cmpFn)
 
 		s.Require().Equal([]uint64{2, 3, 1}, []uint64{pools[0].GetId(), pools[1].GetId(), pools[2].GetId()})
 	})
 }
 
-func (s *PoolsUsecaseTestSuite) TestSetPoolAPRAndFeeDataIfConfigured() {
+func (s *PoolsUsecaseTestSuite) TestIncentivesSnapshotAndGetPoolsWithoutMarketIncentivesFlag() {
 	var (
-		// Helper functions to modify the APR and fee data
 		withIsAPRStale = func(aprData sqspassthroughdomain.PoolAPRDataStatusWrap) sqspassthroughdomain.PoolAPRDataStatusWrap {
 			aprData.IsStale = true
 			return aprData
@@ -1398,7 +1408,6 @@ func (s *PoolsUsecaseTestSuite) TestSetPoolAPRAndFeeDataIfConfigured() {
 			return feeData
 		}
 
-		// Empty APR and fee data
 		emptyAPRData = sqspassthroughdomain.PoolAPRDataStatusWrap{}
 		emptyFeeData = sqspassthroughdomain.PoolFeesDataStatusWrap{}
 	)
@@ -1406,8 +1415,9 @@ func (s *PoolsUsecaseTestSuite) TestSetPoolAPRAndFeeDataIfConfigured() {
 	testCases := []struct {
 		name string
 
-		pool ingesttypes.PoolI
-		opts []domain.PoolsOption
+		pool    ingesttypes.PoolI
+		needAPR bool
+		needFee bool
 
 		shouldForceAPRFetcherError  bool
 		shouldForceFeesFetcherError bool
@@ -1419,91 +1429,119 @@ func (s *PoolsUsecaseTestSuite) TestSetPoolAPRAndFeeDataIfConfigured() {
 		expectedFeesData sqspassthroughdomain.PoolFeesDataStatusWrap
 	}{
 		{
-			name: "no APR or fees data configured",
-
-			pool: &mocks.MockRoutablePool{
-				ID: defaultPoolID,
-			},
-
-			opts: []domain.PoolsOption{},
-
+			name:             "no APR or fees requested",
+			pool:             &mocks.MockRoutablePool{ID: defaultPoolID},
 			expectedAPRData:  emptyAPRData,
 			expectedFeesData: emptyFeeData,
 		},
 		{
-			name: "APR and fees data configured",
-
-			pool: &mocks.MockRoutablePool{
-				ID: defaultPoolID,
-			},
-
-			opts: []domain.PoolsOption{
-				domain.WithMarketIncentives(true),
-			},
-
+			name:             "APR and fees data configured",
+			pool:             &mocks.MockRoutablePool{ID: defaultPoolID},
+			needAPR:          true,
+			needFee:          true,
 			expectedAPRData:  defaultAPRData,
 			expectedFeesData: defaultFeeData,
 		},
 		{
-			name: "pool missing from the fetched data is not an error",
-
-			pool: &mocks.MockRoutablePool{
-				ID: defaultPoolID + 1,
-			},
-
-			opts: []domain.PoolsOption{
-				domain.WithMarketIncentives(true),
-			},
-
+			name:             "pool missing from the fetched data is not an error",
+			pool:             &mocks.MockRoutablePool{ID: defaultPoolID + 1},
+			needAPR:          true,
+			needFee:          true,
 			expectedAPRData:  emptyAPRData,
 			expectedFeesData: emptyFeeData,
 		},
 		{
-			name: "with apr and fee data both stale",
-
-			pool: &mocks.MockRoutablePool{
-				ID: defaultPoolID,
-			},
-
-			opts: []domain.PoolsOption{
-				domain.WithMarketIncentives(true),
-			},
-
+			name:                        "with apr and fee data both stale and error",
+			pool:                        &mocks.MockRoutablePool{ID: defaultPoolID},
+			needAPR:                     true,
+			needFee:                     true,
 			shouldForceAPRFetcherError:  true,
 			shouldForceFeesFetcherError: true,
-
-			isAPRDataStale: true,
-			isFeeDataStale: true,
-
-			expectedAPRData:  withIsAPRError(withIsAPRStale(defaultAPRData)),
-			expectedFeesData: withIsFeeError(withIsFeeStale(defaultFeeData)),
+			isAPRDataStale:              true,
+			isFeeDataStale:              true,
+			expectedAPRData:             withIsAPRError(withIsAPRStale(defaultAPRData)),
+			expectedFeesData:            withIsFeeError(withIsFeeStale(defaultFeeData)),
 		},
 	}
 
 	for _, tc := range testCases {
 		s.Run(tc.name, func() {
 			poolsUseCase := s.newDefaultPoolsUseCase()
+			poolsUseCase.RegisterAPRFetcher(getMockAPRFetcher(tc.shouldForceAPRFetcherError, tc.isAPRDataStale))
+			poolsUseCase.RegisterPoolFeesFetcher(getMockFeesFetcher(tc.shouldForceFeesFetcherError, tc.isFeeDataStale))
 
-			// Register mock APR fetcher
-			mockAPRFetcher := getMockAPRFetcher(tc.shouldForceAPRFetcherError, tc.isAPRDataStale)
-			poolsUseCase.RegisterAPRFetcher(mockAPRFetcher)
-
-			// Register mock fees fetcher
-			mockFeesFetcher := getMockFeesFetcher(tc.shouldForceFeesFetcherError, tc.isFeeDataStale)
-			poolsUseCase.RegisterPoolFeesFetcher(mockFeesFetcher)
-
-			// System under test
-			var opts domain.PoolsOptions
-			for _, opt := range tc.opts {
-				opt(&opts)
-			}
-			poolsUseCase.SetPoolAPRAndFeeDataIfConfigured(tc.pool, opts)
-
-			// Validate mutations
-			s.Require().Equal(tc.expectedAPRData, tc.pool.GetAPRData())
-			s.Require().Equal(tc.expectedFeesData, tc.pool.GetFeesData())
+			snap := poolsUseCase.NewIncentivesSnapshot(tc.needAPR, tc.needFee)
+			s.Require().Equal(tc.expectedAPRData, snap.GetAPR(tc.pool))
+			s.Require().Equal(tc.expectedFeesData, snap.GetFees(tc.pool))
+			// Shared pool must not be mutated.
+			s.Require().Equal(emptyAPRData, tc.pool.GetAPRData())
+			s.Require().Equal(emptyFeeData, tc.pool.GetFeesData())
 		})
 	}
+
+	s.Run("filter[incentive] and market/APR sorts work without with_market_incentives", func() {
+		poolsUseCase := s.newDefaultPoolsUseCase()
+		p1 := ingesttypes.NewPool(&mocks.ChainPoolMock{ID: 1, Type: poolmanagertypes.Balancer}, ingesttypes.SQSPool{PoolLiquidityCap: osmomath.NewInt(500)})
+		p2 := ingesttypes.NewPool(&mocks.ChainPoolMock{ID: 2, Type: poolmanagertypes.Balancer}, ingesttypes.SQSPool{PoolLiquidityCap: osmomath.NewInt(100)})
+		p3 := ingesttypes.NewPool(&mocks.ChainPoolMock{ID: 3, Type: poolmanagertypes.Balancer}, ingesttypes.SQSPool{PoolLiquidityCap: osmomath.NewInt(900)})
+		s.Require().NoError(poolsUseCase.StorePools([]ingesttypes.PoolI{p1, p2, p3}))
+
+		aprFetcher := datafetchers.NewMapFetcher(func() (map[uint64]sqspassthroughdomain.PoolAPR, error) {
+			return map[uint64]sqspassthroughdomain.PoolAPR{
+				1: {PoolID: 1, OsmosisAPR: sqspassthroughdomain.PoolDataRange{Lower: 1, Upper: 5}, TotalAPR: sqspassthroughdomain.PoolDataRange{Upper: 5}},
+				2: {PoolID: 2, SuperfluidAPR: sqspassthroughdomain.PoolDataRange{Lower: 2, Upper: 15}, TotalAPR: sqspassthroughdomain.PoolDataRange{Upper: 15}},
+			}, nil
+		}, time.Hour, &log.NoOpLogger{})
+		defer aprFetcher.Close()
+
+		feeFetcher := datafetchers.NewMapFetcher(func() (map[uint64]sqspassthroughdomain.PoolFee, error) {
+			return map[uint64]sqspassthroughdomain.PoolFee{
+				1: {PoolID: "1", Volume24h: 100},
+				2: {PoolID: "2", Volume24h: 500},
+				3: {PoolID: "3", Volume24h: 250},
+			}, nil
+		}, time.Hour, &log.NoOpLogger{})
+		defer feeFetcher.Close()
+
+		for range 100 {
+			if _, _, e1 := aprFetcher.Get(); e1 == nil {
+				if _, _, e2 := feeFetcher.Get(); e2 == nil {
+					break
+				}
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+
+		poolsUseCase.RegisterAPRFetcher(aprFetcher)
+		poolsUseCase.RegisterPoolFeesFetcher(feeFetcher)
+
+		// Filter by SUPERFLUID incentive without setting WithMarketIncentives.
+		filtered, total, err := poolsUseCase.GetPools(domain.WithFilter(&api.GetPoolsRequestFilter{
+			Incentive: []api.IncentiveType{api.IncentiveType_SUPERFLUID},
+		}))
+		s.Require().NoError(err)
+		s.Require().Equal(uint64(1), total)
+		s.Require().Len(filtered, 1)
+		s.Require().Equal(uint64(2), filtered[0].GetId())
+		// Without WithMarketIncentives, response does not attach APR/fees onto returned pool.
+		s.Require().Equal(emptyAPRData, filtered[0].GetAPRData())
+
+		// Sort by market.volume24hUsd descending without setting WithMarketIncentives.
+		byVol, _, err := poolsUseCase.GetPools(domain.WithSort(&v1beta1.SortRequest{
+			Fields: []*v1beta1.SortField{{Field: "market.volume24hUsd", Direction: v1beta1.SortDirection_DESCENDING}},
+		}))
+		s.Require().NoError(err)
+		s.Require().Len(byVol, 3)
+		s.Require().Equal([]uint64{2, 3, 1}, []uint64{byVol[0].GetId(), byVol[1].GetId(), byVol[2].GetId()})
+
+		// Sort by incentives.aprBreakdown.total.upper descending without setting WithMarketIncentives.
+		byAPR, _, err := poolsUseCase.GetPools(domain.WithSort(&v1beta1.SortRequest{
+			Fields: []*v1beta1.SortField{{Field: "incentives.aprBreakdown.total.upper", Direction: v1beta1.SortDirection_DESCENDING}},
+		}))
+		s.Require().NoError(err)
+		s.Require().Len(byAPR, 3)
+		s.Require().Equal([]uint64{2, 1, 3}, []uint64{byAPR[0].GetId(), byAPR[1].GetId(), byAPR[2].GetId()})
+	})
 }
 
 func (s *PoolsUsecaseTestSuite) newRoutablePool(pool ingesttypes.PoolI, tokenInDenom string, tokenOutDenom string, takerFee osmomath.Dec) domain.RoutablePool {
