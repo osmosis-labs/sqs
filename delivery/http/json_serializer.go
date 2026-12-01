@@ -3,17 +3,13 @@ package http
 import (
 	"bufio"
 	"bytes"
-	"compress/gzip"
 	jsonv1 "encoding/json"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"net/http"
-	"strconv"
-	"strings"
 	"sync"
 
 	sdk "github.com/cosmos/cosmos-sdk/types"
@@ -42,10 +38,6 @@ const streamWriterBufferBytes = 32 << 10
 var (
 	responseBufferPool = sync.Pool{New: func() any { return new(bytes.Buffer) }}
 	streamWriterPool   = sync.Pool{New: func() any { return bufio.NewWriterSize(io.Discard, streamWriterBufferBytes) }}
-	gzipWriterPool     = sync.Pool{New: func() any {
-		w, _ := gzip.NewWriterLevel(io.Discard, gzip.BestSpeed)
-		return w
-	}}
 )
 
 // responseOptions encode every Echo response and server-sent event. Built once so json can cache
@@ -228,45 +220,18 @@ func MarshalResponseWrite(w io.Writer, v any) error {
 	return json.MarshalWrite(w, v, responseOptions)
 }
 
-// StreamJSON writes an HTTP JSON response directly through a pooled 32 KiB writer (or a pooled
-// best-speed gzip writer when compress is true and the client advertises gzip in Accept-Encoding),
-// avoiding multi-megabyte per-request response buffers and slow-client heap retention.
+// StreamJSON writes an HTTP JSON response directly through a pooled 32 KiB writer, avoiding
+// multi-megabyte per-request response buffers and slow-client heap retention.
 //
 // Callers must validate inputs and fallible encodings before calling StreamJSON because headers
-// and status are committed before write runs. If write fails mid-stream, StreamJSON skips closing
-// the gzip trailer / flushing the stream and panics with http.ErrAbortHandler so net/http resets
-// the connection rather than delivering a truncated 200 OK body with a valid end-of-stream marker.
-func StreamJSON(c echo.Context, status int, compress bool, write func(io.Writer) error) error {
+// and status are committed before write runs. If write or flush fails mid-stream, StreamJSON skips
+// flushing any partial buffer and panics with http.ErrAbortHandler so net/http resets the
+// connection rather than delivering a truncated 200 OK body with a valid end-of-stream marker.
+func StreamJSON(c echo.Context, status int, write func(io.Writer) error) error {
 	res := c.Response()
-	hdr := res.Header()
-	hdr.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
-
-	if compress {
-		hdr.Add(echo.HeaderVary, echo.HeaderAcceptEncoding)
-		if acceptsGzip(c.Request()) {
-			hdr.Set(echo.HeaderContentEncoding, "gzip")
-			res.WriteHeader(status)
-
-			gz := gzipWriterPool.Get().(*gzip.Writer)
-			gz.Reset(res)
-			writeErr := write(gz)
-			if writeErr != nil {
-				// Do not emit a valid gzip EOF trailer on a truncated body.
-				gz.Reset(io.Discard)
-				gzipWriterPool.Put(gz)
-				panic(http.ErrAbortHandler)
-			}
-			closeErr := gz.Close()
-			gz.Reset(io.Discard)
-			gzipWriterPool.Put(gz)
-			if closeErr != nil {
-				panic(http.ErrAbortHandler)
-			}
-			return nil
-		}
-	}
-
+	res.Header().Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 	res.WriteHeader(status)
+
 	bw := streamWriterPool.Get().(*bufio.Writer)
 	bw.Reset(res)
 	writeErr := write(bw)
@@ -282,70 +247,6 @@ func StreamJSON(c echo.Context, status int, compress bool, write func(io.Writer)
 		panic(http.ErrAbortHandler)
 	}
 	return nil
-}
-
-// acceptsGzip reports whether req's Accept-Encoding header permits gzip encoding (RFC 9110).
-// Explicit gzip entries take precedence over wildcard (*); any explicit gzip;q=0 rejects gzip.
-func acceptsGzip(req *http.Request) bool {
-	if req == nil {
-		return false
-	}
-	hasExplicitGzip := false
-	explicitGzipAllowed := false
-	wildcardAllowed := false
-
-	for _, header := range req.Header.Values(echo.HeaderAcceptEncoding) {
-		for part := range strings.SplitSeq(header, ",") {
-			coding, params, hasParams := strings.Cut(part, ";")
-			coding = strings.TrimSpace(coding)
-			isGzip := strings.EqualFold(coding, "gzip")
-			isWildcard := coding == "*"
-			if !isGzip && !isWildcard {
-				continue
-			}
-
-			q := 1.0
-			if hasParams {
-				parsed, ok := parseQValue(params)
-				if !ok {
-					continue
-				}
-				q = parsed
-			}
-
-			if isGzip {
-				hasExplicitGzip = true
-				if q == 0 {
-					return false
-				}
-				explicitGzipAllowed = true
-			} else if q > 0 {
-				wildcardAllowed = true
-			}
-		}
-	}
-
-	if hasExplicitGzip {
-		return explicitGzipAllowed
-	}
-	return wildcardAllowed
-}
-
-// parseQValue parses an RFC 9110 qvalue parameter (0 <= q <= 1, finite).
-// Returns (1, true) when no q parameter is present, or (0, false) if malformed.
-func parseQValue(params string) (float64, bool) {
-	for param := range strings.SplitSeq(params, ";") {
-		k, v, ok := strings.Cut(param, "=")
-		if !ok || !strings.EqualFold(strings.TrimSpace(k), "q") {
-			continue
-		}
-		q, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
-		if err != nil || math.IsNaN(q) || math.IsInf(q, 0) || q < 0 || q > 1 {
-			return 0, false
-		}
-		return q, true
-	}
-	return 1, true
 }
 
 // JSONSerializer is an echo.JSONSerializer backed by encoding/json/v2.

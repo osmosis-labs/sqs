@@ -1,10 +1,8 @@
 package http
 
 import (
-	"compress/gzip"
 	jsonv1 "encoding/json"
 	"fmt"
-	"io"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -116,30 +114,6 @@ func TestGetPools_PoolsKeepV1Encoding(t *testing.T) {
 		require.Equal(t, string(want), string(got.Data))
 	})
 
-	t.Run("gzip matches v1 bytes", func(t *testing.T) {
-		e := deliveryhttp.NewEcho()
-		NewPoolsHandler(e, &mocks.PoolsUsecaseMock{
-			GetPoolsFunc: func(...domain.PoolsOption) ([]ingesttypes.PoolI, uint64, error) {
-				return pools, uint64(len(pools)), nil
-			},
-		})
-		req := httptest.NewRequest(http.MethodGet, "/pools?IDs=1", nil)
-		req.Header.Set(echo.HeaderAcceptEncoding, "gzip")
-		rec := httptest.NewRecorder()
-		e.ServeHTTP(rec, req)
-
-		require.Equal(t, http.StatusOK, rec.Code)
-		require.Equal(t, "gzip", rec.Header().Get(echo.HeaderContentEncoding))
-		require.Equal(t, echo.HeaderAcceptEncoding, rec.Header().Get(echo.HeaderVary))
-
-		zr, err := gzip.NewReader(rec.Body)
-		require.NoError(t, err)
-		body, err := io.ReadAll(zr)
-		require.NoError(t, err)
-		require.NoError(t, zr.Close())
-		require.Equal(t, string(want)+"\n", string(body))
-	})
-
 	t.Run("pretty query parameter", func(t *testing.T) {
 		rec := servePools(t, pools[:2], "/pools?IDs=1&pretty")
 		require.Equal(t, http.StatusOK, rec.Code)
@@ -211,7 +185,7 @@ func TestGetPools_IncentivesDoNotLeakAcrossRequests(t *testing.T) {
 	require.NotContains(t, recWithout.Body.String(), `"volume_24h":1234.5`)
 }
 
-func TestGetConcentratedPoolTicks_StreamingAndGzip(t *testing.T) {
+func TestGetConcentratedPoolTicks_Streaming(t *testing.T) {
 	e, largestTickID, tickModel, cleanup := setupRealPoolsHandler(t)
 	defer cleanup()
 
@@ -220,26 +194,10 @@ func TestGetConcentratedPoolTicks_StreamingAndGzip(t *testing.T) {
 	wantCtx := e.NewContext(httptest.NewRequest(http.MethodGet, "/", nil), wantRec)
 	require.NoError(t, deliveryhttp.JSONSerializer{}.Serialize(wantCtx, tickModel, ""))
 
-	// Uncompressed streaming response.
 	rec := httptest.NewRecorder()
 	e.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/pools/ticks/%d", largestTickID), nil))
 	require.Equal(t, http.StatusOK, rec.Code)
 	require.Equal(t, wantRec.Body.String(), rec.Body.String())
-
-	// Gzipped streaming response.
-	reqGz := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/pools/ticks/%d", largestTickID), nil)
-	reqGz.Header.Set(echo.HeaderAcceptEncoding, "gzip")
-	recGz := httptest.NewRecorder()
-	e.ServeHTTP(recGz, reqGz)
-	require.Equal(t, http.StatusOK, recGz.Code)
-	require.Equal(t, "gzip", recGz.Header().Get(echo.HeaderContentEncoding))
-
-	zr, err := gzip.NewReader(recGz.Body)
-	require.NoError(t, err)
-	gotGz, err := io.ReadAll(zr)
-	require.NoError(t, err)
-	require.NoError(t, zr.Close())
-	require.Equal(t, wantRec.Body.String(), string(gotGz))
 }
 
 func setupRealPoolsHandler(tb testing.TB) (*echo.Echo, uint64, *ingesttypes.TickModel, func()) {
@@ -346,28 +304,22 @@ func BenchmarkGetPools(b *testing.B) {
 	defer cleanup()
 
 	cases := []struct {
-		name           string
-		target         string
-		acceptEncoding string
+		name   string
+		target string
 	}{
 		{name: "All", target: "/pools"},
-		{name: "All_Gzip", target: "/pools", acceptEncoding: "gzip"},
 		{name: "All_WithIncentives", target: "/pools?filter[with_market_incentives]=true"},
 		{name: "Paginated50_Sorted_WithIncentives", target: "/pools?page[number]=0&page[size]=50&sort=-totalFiatValueLocked&filter[with_market_incentives]=true"},
 		{name: "SingleID_Legacy", target: "/pools?IDs=1"},
 		{name: "Search_Partial", target: "/pools?filter[search]=osmo"},
 		{name: "FilterDenom", target: "/pools?filter[denom]=osmo"},
 		{name: "Ticks_LargestPool", target: fmt.Sprintf("/pools/ticks/%d", largestTickID)},
-		{name: "Ticks_LargestPool_Gzip", target: fmt.Sprintf("/pools/ticks/%d", largestTickID), acceptEncoding: "gzip"},
 		{name: "CanonicalOrderbooks", target: "/pools/canonical-orderbooks"},
 	}
 
 	for _, tc := range cases {
 		b.Run(tc.name, func(b *testing.B) {
 			req := httptest.NewRequest(http.MethodGet, tc.target, nil)
-			if tc.acceptEncoding != "" {
-				req.Header.Set(echo.HeaderAcceptEncoding, tc.acceptEncoding)
-			}
 			rw := newBenchCountingResponseWriter()
 			// Warm cache once before measuring steady-state serving.
 			e.ServeHTTP(rw, req)

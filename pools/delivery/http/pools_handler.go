@@ -139,8 +139,7 @@ func (a *PoolsHandler) GetPools(c echo.Context) error {
 		meta = v1beta1.NewPaginationResponse(req.Pagination, total)
 	}
 
-	compress := len(pools) >= minPoolsForGzip
-	return deliveryhttp.StreamJSON(c, http.StatusOK, compress, func(w io.Writer) error {
+	return deliveryhttp.StreamJSON(c, http.StatusOK, func(w io.Writer) error {
 		if isLegacy {
 			if _, err := w.Write(openBracketByte); err != nil {
 				return err
@@ -223,8 +222,7 @@ func (a *PoolsHandler) GetConcentratedPoolTicks(c echo.Context) error {
 		return c.JSON(http.StatusOK, tickModel)
 	}
 
-	compress := tickModel != nil && len(tickModel.Ticks) >= minTicksForGzip
-	return deliveryhttp.StreamJSON(c, http.StatusOK, compress, func(w io.Writer) error {
+	return deliveryhttp.StreamJSON(c, http.StatusOK, func(w io.Writer) error {
 		if err := deliveryhttp.MarshalResponseWrite(w, tickModel); err != nil {
 			return err
 		}
@@ -319,13 +317,7 @@ func convertPoolsToResponse(c echo.Context, req *api.GetPoolsRequest, p []ingest
 	}
 }
 
-const (
-	// Minimum item counts before enabling gzip compression, avoiding gzip framing overhead on tiny responses.
-	minPoolsForGzip = 4
-	minTicksForGzip = 16
-
-	maxPooledCorePrefixSliceCap = 8192
-)
+const maxPooledCorePrefixSliceCap = 8192
 
 // poolCoreResponse mirrors the non-incentive prefix fields of PoolResponse in exact wire order
 // so each PoolWrapper can cache its pre-serialized JSON prefix independently of APR/fees data.
