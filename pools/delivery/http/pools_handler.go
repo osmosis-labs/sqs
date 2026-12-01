@@ -357,7 +357,11 @@ var corePrefixSlicePool = sync.Pool{
 }
 
 func getCorePrefixSlice(n int) *[][]byte {
-	sp := corePrefixSlicePool.Get().(*[][]byte)
+	sp, ok := corePrefixSlicePool.Get().(*[][]byte)
+	if !ok {
+		s := make([][]byte, n)
+		return &s
+	}
 	s := *sp
 	if cap(s) < n {
 		s = make([][]byte, n)

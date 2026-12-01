@@ -232,8 +232,12 @@ func StreamJSON(c echo.Context, status int, write func(io.Writer) error) error {
 	res.Header().Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 	res.WriteHeader(status)
 
-	bw := streamWriterPool.Get().(*bufio.Writer)
-	bw.Reset(res)
+	bw, ok := streamWriterPool.Get().(*bufio.Writer)
+	if !ok {
+		bw = bufio.NewWriterSize(res, streamWriterBufferBytes)
+	} else {
+		bw.Reset(res)
+	}
 	writeErr := write(bw)
 	if writeErr != nil {
 		bw.Reset(io.Discard)
