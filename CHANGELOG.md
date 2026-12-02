@@ -49,11 +49,13 @@ Requests that exceed the new bounds are rejected with 400. Response shapes are u
 
 ### Features
 
+- #767 | `/passthrough/portfolio-assets/{address}` adds an `in-orders` category with the funds held in the address's orderbook limit orders: the unfilled part in the asset the order was placed with, plus the filled but unclaimed part in the asset it fills into. The output is before the claim bounty and maker fee. If an orderbook or order cannot be read, the category is marked best effort
 - #740 | Report the quote denom's peg against US dollars: `/router/quote` carries an optional `quote_usd_peg`, and `/tokens/prices?includeQuoteUsdPeg=true` wraps the response as `{"prices": ..., "quote_usd_peg": ...}`. Configured under `pricing.quote-usd-peg`, off by default; enabling it requires `coingecko-quote-currency` `usd`
 - #735 | The router skips paused transmuters and refuses swaps that a transmuter's corrupted denoms would block. A quote refused by a transmuter (paused, or a corrupted denom) returns 422 rather than 500
 
 ### Improvements
 
+- #768 | `/pools` and the concentrated pool ticks endpoint write their JSON straight to the connection, and `/pools` caches each pool's serialized form, which cuts allocations and GC pressure on the read path. Response bodies are unchanged
 - #763 | Portfolio assets fetch the chain queries concurrently and price all categories with one batched call. If the batch fails, the denoms are priced one by one, so a denom that cannot be priced marks only the categories holding it as best effort
 - #752 | Candidate route search reuses its nodes slice and drops a redundant queue
 - #758, #759, #761, #762 | Remove `domain/pipeline`, stdlib wrappers, the chain registry actor loop and the fillbot context subpackages
