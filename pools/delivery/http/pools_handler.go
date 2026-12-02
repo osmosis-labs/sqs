@@ -1,8 +1,13 @@
 package http
 
 import (
+	"bytes"
+	"fmt"
+	"io"
+	"math"
 	"net/http"
 	"strconv"
+	"sync"
 
 	sdk "github.com/cosmos/cosmos-sdk/types"
 	"github.com/labstack/echo/v4"
@@ -85,17 +90,12 @@ func (a *PoolsHandler) GetPools(c echo.Context) error {
 		return c.JSON(http.StatusBadRequest, domain.ResponseError{Message: err.Error()})
 	}
 
-	var (
-		pools []ingesttypes.PoolI
-	)
-
 	filters := []domain.PoolsOption{
 		domain.WithFilter(req.Filter),
 		domain.WithPagination(req.Pagination),
 		domain.WithSort(req.Sort),
 	}
 
-	// Get pools
 	pools, total, err := a.PUsecase.GetPools(
 		filters...,
 	)
@@ -103,10 +103,102 @@ func (a *PoolsHandler) GetPools(c echo.Context) error {
 		return c.JSON(domain.GetStatusCode(err), ResponseError{Message: err.Error()})
 	}
 
-	// Convert pools to the appropriate format
-	resultPools := convertPoolsToResponse(c, &req, pools, total)
+	// Indented debug responses go through Echo's standard serializer.
+	if shouldPrettyPrint(c) {
+		resultPools := convertPoolsToResponse(c, &req, pools, total)
+		return c.JSON(http.StatusOK, resultPools)
+	}
 
-	return c.JSON(http.StatusOK, resultPools)
+	// Pre-resolve cached core JSON prefixes and validate incentive floats before committing
+	// HTTP headers so any encoding error leaves the response uncommitted for Echo's error handler.
+	corePrefixesPtr := getCorePrefixSlice(len(pools))
+	defer putCorePrefixSlice(corePrefixesPtr)
+	corePrefixes := *corePrefixesPtr
+	for i, pool := range pools {
+		if provider, ok := pool.(ingesttypes.CoreJSONProvider); ok {
+			prefix, err := provider.GetOrBuildCoreJSON(buildPoolCoreJSONPrefix)
+			if err != nil {
+				return err
+			}
+			corePrefixes[i] = prefix
+		} else {
+			prefix, err := buildPoolCoreJSONPrefixWithType(pool.GetUnderlyingPool(), pool.GetSQSPoolModel(), pool.GetType())
+			if err != nil {
+				return err
+			}
+			corePrefixes[i] = prefix
+		}
+		if err := validateIncentivesFinite(pool.GetAPRData(), pool.GetFeesData()); err != nil {
+			return err
+		}
+	}
+
+	isLegacy := req.IsLegacy(c)
+	var meta *v1beta1.PaginationResponse
+	if !isLegacy {
+		meta = v1beta1.NewPaginationResponse(req.Pagination, total)
+	}
+
+	return deliveryhttp.StreamJSON(c, http.StatusOK, func(w io.Writer) error {
+		if isLegacy {
+			if _, err := w.Write(openBracketByte); err != nil {
+				return err
+			}
+		} else {
+			if _, err := w.Write(dataEnvelopeOpen); err != nil {
+				return err
+			}
+		}
+
+		for i, pool := range pools {
+			if i > 0 {
+				if _, err := w.Write(commaByte); err != nil {
+					return err
+				}
+			}
+
+			if _, err := w.Write(corePrefixes[i]); err != nil {
+				return err
+			}
+			aprData := pool.GetAPRData()
+			feesData := pool.GetFeesData()
+			if aprData == zeroAPRData && feesData == zeroFeesData {
+				if _, err := w.Write(emptyIncentivesJSONSuffix); err != nil {
+					return err
+				}
+			} else {
+				if _, err := w.Write(aprFieldPrefix); err != nil {
+					return err
+				}
+				if err := deliveryhttp.MarshalResponseWrite(w, aprData); err != nil {
+					return err
+				}
+				if _, err := w.Write(feesFieldPrefix); err != nil {
+					return err
+				}
+				if err := deliveryhttp.MarshalResponseWrite(w, feesData); err != nil {
+					return err
+				}
+				if _, err := w.Write(closeBraceByte); err != nil {
+					return err
+				}
+			}
+		}
+
+		if isLegacy {
+			_, err := w.Write(arrayCloseNewline)
+			return err
+		}
+
+		if _, err := w.Write(metaFieldPrefix); err != nil {
+			return err
+		}
+		if err := deliveryhttp.MarshalResponseWrite(w, meta); err != nil {
+			return err
+		}
+		_, err := w.Write(objectCloseNewline)
+		return err
+	})
 }
 
 func (a *PoolsHandler) GetConcentratedPoolTicks(c echo.Context) error {
@@ -126,7 +218,17 @@ func (a *PoolsHandler) GetConcentratedPoolTicks(c echo.Context) error {
 		return c.JSON(http.StatusNotFound, ResponseError{Message: "tick model not found for given pool"})
 	}
 
-	return c.JSON(http.StatusOK, tickModel)
+	if shouldPrettyPrint(c) {
+		return c.JSON(http.StatusOK, tickModel)
+	}
+
+	return deliveryhttp.StreamJSON(c, http.StatusOK, func(w io.Writer) error {
+		if err := deliveryhttp.MarshalResponseWrite(w, tickModel); err != nil {
+			return err
+		}
+		_, err := w.Write(newlineByte)
+		return err
+	})
 }
 
 // @Summary Get canonical orderbook pool ID for the given base and quote.
@@ -176,15 +278,23 @@ func (a *PoolsHandler) GetCanonicalOrderbooks(c echo.Context) error {
 	return c.JSON(http.StatusOK, orderbookData)
 }
 
-// convertPoolToResponse convertes a given pool to the appropriate response type.
+// convertPoolToResponse converts a given pool to the appropriate response type.
 func convertPoolToResponse(pool ingesttypes.PoolI) PoolResponse {
+	chainModel := pool.GetUnderlyingPool()
+	sqsModel := pool.GetSQSPoolModel()
+	var poolType poolmanagertypes.PoolType
+	if chainModel != nil {
+		poolType = chainModel.GetType()
+	} else {
+		poolType = pool.GetType()
+	}
 	return PoolResponse{
-		ChainModel:        pool.GetUnderlyingPool(),
-		Balances:          pool.GetSQSPoolModel().Balances,
-		Type:              pool.GetType(),
-		SpreadFactor:      pool.GetSQSPoolModel().SpreadFactor,
-		LiquidityCap:      pool.GetLiquidityCap(),
-		LiquidityCapError: pool.GetLiquidityCapError(),
+		ChainModel:        chainModel,
+		Balances:          sqsModel.Balances,
+		Type:              poolType,
+		SpreadFactor:      sqsModel.SpreadFactor,
+		LiquidityCap:      sqsModel.PoolLiquidityCap,
+		LiquidityCapError: sqsModel.PoolLiquidityCapError,
 		APRData:           pool.GetAPRData(),
 		FeesData:          pool.GetFeesData(),
 	}
@@ -205,4 +315,129 @@ func convertPoolsToResponse(c echo.Context, req *api.GetPoolsRequest, p []ingest
 		Data: pools,
 		Meta: v1beta1.NewPaginationResponse(req.Pagination, total),
 	}
+}
+
+const maxPooledCorePrefixSliceCap = 8192
+
+// poolCoreResponse mirrors the non-incentive prefix fields of PoolResponse in exact wire order
+// so each PoolWrapper can cache its pre-serialized JSON prefix independently of APR/fees data.
+type poolCoreResponse struct {
+	ChainModel        poolmanagertypes.PoolI    `json:"chain_model"`
+	Balances          sdk.Coins                 `json:"balances"`
+	Type              poolmanagertypes.PoolType `json:"type"`
+	SpreadFactor      osmomath.Dec              `json:"spread_factor"`
+	LiquidityCap      osmomath.Int              `json:"liquidity_cap"`
+	LiquidityCapError string                    `json:"liquidity_cap_error"`
+}
+
+// emptyIncentivesJSONSuffix is the exact v1 JSON encoding of zero-valued apr_data and fees_data
+// followed by the closing brace of PoolResponse.
+var (
+	emptyIncentivesJSONSuffix = []byte(`,"apr_data":{"swap_fees":{},"superfluid":{},"osmosis":{},"boost":{},"total_apr":{}},"fees_data":{"volume_24h":0,"volume_7d":0,"fees_spent_24h":0,"fees_spent_7d":0,"fees_percentage":""}}`)
+	aprFieldPrefix            = []byte(`,"apr_data":`)
+	feesFieldPrefix           = []byte(`,"fees_data":`)
+	dataEnvelopeOpen          = []byte(`{"data":[`)
+	metaFieldPrefix           = []byte(`],"meta":`)
+	objectCloseNewline        = []byte("}\n")
+	arrayCloseNewline         = []byte("]\n")
+	commaByte                 = []byte{','}
+	openBracketByte           = []byte{'['}
+	closeBraceByte            = []byte{'}'}
+	newlineByte               = []byte{'\n'}
+
+	zeroAPRData  sqspassthroughdomain.PoolAPRDataStatusWrap
+	zeroFeesData sqspassthroughdomain.PoolFeesDataStatusWrap
+)
+
+var corePrefixSlicePool = sync.Pool{
+	New: func() any {
+		s := make([][]byte, 0, 256)
+		return &s
+	},
+}
+
+func getCorePrefixSlice(n int) *[][]byte {
+	sp, ok := corePrefixSlicePool.Get().(*[][]byte)
+	if !ok {
+		s := make([][]byte, n)
+		return &s
+	}
+	s := *sp
+	if cap(s) < n {
+		s = make([][]byte, n)
+	} else {
+		s = s[:n]
+	}
+	*sp = s
+	return sp
+}
+
+func putCorePrefixSlice(sp *[][]byte) {
+	s := *sp
+	if cap(s) > maxPooledCorePrefixSliceCap {
+		return
+	}
+	clear(s)
+	*sp = s[:0]
+	corePrefixSlicePool.Put(sp)
+}
+
+func shouldPrettyPrint(c echo.Context) bool {
+	if c.QueryParams().Has("pretty") {
+		return true
+	}
+	return c.Echo() != nil && c.Echo().Debug
+}
+
+func buildPoolCoreJSONPrefix(chainModel poolmanagertypes.PoolI, sqsModel ingesttypes.SQSPool) ([]byte, error) {
+	var poolType poolmanagertypes.PoolType
+	if chainModel != nil {
+		poolType = chainModel.GetType()
+	}
+	return buildPoolCoreJSONPrefixWithType(chainModel, sqsModel, poolType)
+}
+
+func buildPoolCoreJSONPrefixWithType(chainModel poolmanagertypes.PoolI, sqsModel ingesttypes.SQSPool, poolType poolmanagertypes.PoolType) ([]byte, error) {
+	var buf bytes.Buffer
+	buf.Grow(1024)
+	err := deliveryhttp.MarshalResponseWrite(&buf, poolCoreResponse{
+		ChainModel:        chainModel,
+		Balances:          sqsModel.Balances,
+		Type:              poolType,
+		SpreadFactor:      sqsModel.SpreadFactor,
+		LiquidityCap:      sqsModel.PoolLiquidityCap,
+		LiquidityCapError: sqsModel.PoolLiquidityCapError,
+	})
+	if err != nil {
+		return nil, err
+	}
+	b := buf.Bytes()
+	if len(b) == 0 || b[len(b)-1] != '}' {
+		return nil, io.ErrUnexpectedEOF
+	}
+	// Strip the closing '}' so apr_data and fees_data can be appended directly, and copy into an
+	// exact-sized slice so the cached bytes retain no excess buffer capacity.
+	prefix := make([]byte, len(b)-1)
+	copy(prefix, b[:len(b)-1])
+	return prefix, nil
+}
+
+func validateIncentivesFinite(apr sqspassthroughdomain.PoolAPRDataStatusWrap, fees sqspassthroughdomain.PoolFeesDataStatusWrap) error {
+	if apr == zeroAPRData && fees == zeroFeesData {
+		return nil
+	}
+	for _, f := range [...]float64{
+		apr.SwapFees.Lower, apr.SwapFees.Upper,
+		apr.SuperfluidAPR.Lower, apr.SuperfluidAPR.Upper,
+		apr.OsmosisAPR.Lower, apr.OsmosisAPR.Upper,
+		apr.BoostAPR.Lower, apr.BoostAPR.Upper,
+		apr.TotalAPR.Lower, apr.TotalAPR.Upper,
+		fees.Volume24h, fees.Volume7d,
+		fees.FeesSpent24h, fees.FeesSpent7d,
+	} {
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return fmt.Errorf("non-finite incentive value: %v", f)
+		}
+	}
+	return nil
 }

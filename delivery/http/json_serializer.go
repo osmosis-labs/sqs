@@ -1,6 +1,7 @@
 package http
 
 import (
+	"bufio"
 	"bytes"
 	jsonv1 "encoding/json"
 	"encoding/json/jsontext"
@@ -11,12 +12,14 @@ import (
 	"net/http"
 	"sync"
 
+	sdk "github.com/cosmos/cosmos-sdk/types"
 	"github.com/labstack/echo/v4"
 
-	"github.com/osmosis-labs/sqs/domain/osmomath"
-
+	"github.com/osmosis-labs/osmosis/osmomath"
 	"github.com/osmosis-labs/osmosis/v31/ingest/types/passthroughdomain"
+	"github.com/osmosis-labs/osmosis/v31/x/gamm/pool-models/balancer"
 	poolmanagertypes "github.com/osmosis-labs/osmosis/v31/x/poolmanager/types"
+	sqsosmomath "github.com/osmosis-labs/sqs/domain/osmomath"
 )
 
 // MaxJSONRequestBodyBytes bounds a JSON request body decoded through the Echo serializer.
@@ -24,42 +27,230 @@ import (
 // an arbitrarily large body into memory.
 const MaxJSONRequestBodyBytes = 1 << 20
 
-// maxPooledResponseBufferBytes keeps the occasional very large response (full pool dumps)
-// from pinning its buffer in the pool; such buffers are left to the garbage collector.
+// maxPooledResponseBufferBytes keeps the occasional very large buffered response from pinning
+// its buffer in the pool; such buffers are left to the garbage collector.
 const maxPooledResponseBufferBytes = 1 << 20
 
-var responseBufferPool = sync.Pool{New: func() any { return new(bytes.Buffer) }}
+// streamWriterBufferBytes is the fixed-size bufio.Writer buffer used when streaming large JSON
+// responses directly to the HTTP connection without buffering the entire payload in memory.
+const streamWriterBufferBytes = 32 << 10
+
+var (
+	responseBufferPool = sync.Pool{New: func() any { return new(bytes.Buffer) }}
+	streamWriterPool   = sync.Pool{New: func() any { return bufio.NewWriterSize(io.Discard, streamWriterBufferBytes) }}
+)
 
 // responseOptions encode every Echo response and server-sent event. Built once so json can cache
 // its per-type function lookups on the marshalers.
 var responseOptions = json.JoinOptions(
-	json.WithMarshalers(json.JoinMarshalers(osmomath.JSONMarshalers, dependencyMarshalers)),
+	json.WithMarshalers(json.JoinMarshalers(sqsosmomath.JSONMarshalers, dependencyMarshalers)),
 	// Handlers echo user input (query parameters, denoms) in error messages. v1 replaced invalid
 	// UTF-8 with U+FFFD; rejecting it would turn those 400s into 500s.
 	jsontext.AllowInvalidUTF8(true),
 )
 
-// dependencyMarshalers write Osmosis-owned response types with encoding/json v1, byte for byte as
-// before the v2 migration. v2 refuses some of them outright: the passthrough status wraps embed
-// PoolAPR and PoolFee, which define UnmarshalJSON, and v2 does not inline an embedded struct with
-// JSON methods. Others encode differently: the chain models' generated `omitempty` tags omit zero
-// numbers only under v1 (a concentrated pool would gain "current_tick": 0). These types are not
-// ours to retag, so they keep v1 semantics. Responses carrying them are encoded twice per value,
-// which is what Echo's v1 serializer did for every response.
-var dependencyMarshalers = json.JoinMarshalers(
-	marshalWithV1[poolmanagertypes.PoolI](),
-	marshalWithV1[passthroughdomain.PoolAPRDataStatusWrap](),
-	marshalWithV1[passthroughdomain.PoolFeesDataStatusWrap](),
+// v1LeafOptions provide encoding/json v1 semantics plus fast numeric and sdk.Coins marshalers,
+// used inside balancerPoolMarshaler to avoid an initialization cycle with v1DependencyOptions.
+var v1LeafOptions = json.JoinOptions(
+	jsonv1.DefaultOptionsV1(),
+	json.WithMarshalers(json.JoinMarshalers(
+		sqsosmomath.JSONMarshalers,
+		sdkCoinsMarshaler,
+		intAsLegacyDecMarshaler,
+	)),
 )
 
-func marshalWithV1[T any]() *json.Marshalers {
-	return json.MarshalToFunc(func(enc *jsontext.Encoder, v T) error {
-		b, err := jsonv1.Marshal(v)
-		if err != nil {
+// v1DependencyOptions stream Osmosis-owned pool models directly into the outer jsontext.Encoder
+// with encoding/json v1 semantics (omitting zero numbers on generated omitempty tags, encoding
+// time.Duration as nanoseconds, HTML escaping) while still accelerating Osmosis numeric types,
+// sdk.Coins, and balancer.Pool without nested json.Marshal buffers or re-parsing.
+var v1DependencyOptions = json.JoinOptions(
+	jsonv1.DefaultOptionsV1(),
+	json.WithMarshalers(json.JoinMarshalers(
+		sqsosmomath.JSONMarshalers,
+		sdkCoinsMarshaler,
+		intAsLegacyDecMarshaler,
+		balancerPoolMarshaler,
+	)),
+)
+
+// dependencyMarshalers keep exact v1 wire bytes for Osmosis-owned response types while streaming
+// directly into the outer encoder instead of allocating intermediate []byte slices per value.
+var dependencyMarshalers = json.JoinMarshalers(
+	sdkCoinsMarshaler,
+	poolIMarshaler,
+	aprStatusWrapMarshaler,
+	feesStatusWrapMarshaler,
+)
+
+// sdkCoinsMarshaler writes sdk.Coins directly as a JSON array of coins, bypassing
+// sdk.Coins.MarshalJSON (which calls nested encoding/json.Marshal and drops osmomath marshalers).
+// Nil slices encode as [], matching sdk.Coins.MarshalJSON. String tokens inherit the enclosing
+// encoder's escaping rules (v2 defaults at top level, v1 HTML escaping inside chain_model).
+var sdkCoinsMarshaler = json.MarshalToFunc(func(enc *jsontext.Encoder, coins sdk.Coins) error {
+	if err := enc.WriteToken(jsontext.BeginArray); err != nil {
+		return err
+	}
+	var numBuf [128]byte
+	for i := range coins {
+		c := &coins[i]
+		if err := enc.WriteToken(jsontext.BeginObject); err != nil {
 			return err
 		}
-		return enc.WriteValue(b)
-	})
+		if err := enc.WriteToken(jsontext.String("denom")); err != nil {
+			return err
+		}
+		if err := enc.WriteToken(jsontext.String(c.Denom)); err != nil {
+			return err
+		}
+		if err := enc.WriteToken(jsontext.String("amount")); err != nil {
+			return err
+		}
+		if bi := c.Amount.BigIntMut(); bi != nil {
+			if err := enc.WriteValue(sqsosmomath.AppendQuotedInt(numBuf[:0], bi)); err != nil {
+				return err
+			}
+		} else {
+			if err := enc.WriteToken(jsontext.String("0")); err != nil {
+				return err
+			}
+		}
+		if err := enc.WriteToken(jsontext.EndObject); err != nil {
+			return err
+		}
+	}
+	return enc.WriteToken(jsontext.EndArray)
+})
+
+type intAsLegacyDec osmomath.Int
+
+var intAsLegacyDecMarshaler = json.MarshalToFunc(func(enc *jsontext.Encoder, v intAsLegacyDec) error {
+	bi := osmomath.Int(v).BigIntMut()
+	if bi == nil {
+		return enc.WriteToken(jsontext.String("0.000000000000000000"))
+	}
+	var buf [160]byte
+	return enc.WriteValue(sqsosmomath.AppendQuotedIntAsLegacyDec(buf[:0], bi))
+})
+
+// balancerPoolWire matches balancer.Pool.MarshalJSON's wire layout (balancerPoolPretty).
+// Unlike upstream MarshalJSON, p.Address is emitted verbatim without Bech32 decode/re-encode
+// validation (ingested chain pools already carry canonical Bech32 addresses), and TotalWeight is
+// formatted directly as an 18-decimal string without allocating a scaled big.Int.
+type balancerPoolWire struct {
+	Address            string               `json:"address"`
+	Id                 uint64               `json:"id"`
+	PoolParams         balancer.PoolParams  `json:"pool_params"`
+	FuturePoolGovernor string               `json:"future_pool_governor"`
+	TotalWeight        intAsLegacyDec       `json:"total_weight"`
+	TotalShares        sdk.Coin             `json:"total_shares"`
+	PoolAssets         []balancer.PoolAsset `json:"pool_assets"`
+}
+
+var balancerPoolMarshaler = json.MarshalToFunc(func(enc *jsontext.Encoder, p balancer.Pool) error {
+	return json.MarshalEncode(enc, balancerPoolWire{
+		Address:            p.Address,
+		Id:                 p.Id,
+		PoolParams:         p.PoolParams,
+		FuturePoolGovernor: p.FuturePoolGovernor,
+		TotalWeight:        intAsLegacyDec(p.TotalWeight),
+		TotalShares:        p.TotalShares,
+		PoolAssets:         p.PoolAssets,
+	}, v1LeafOptions)
+})
+
+var poolIMarshaler = json.MarshalToFunc(func(enc *jsontext.Encoder, v poolmanagertypes.PoolI) error {
+	if v == nil {
+		return enc.WriteToken(jsontext.Null)
+	}
+	return json.MarshalEncode(enc, v, v1DependencyOptions)
+})
+
+type poolDataRangeWire struct {
+	Lower float64 `json:"lower,omitzero"`
+	Upper float64 `json:"upper,omitzero"`
+}
+
+type poolAPRStatusWire struct {
+	SwapFees      poolDataRangeWire `json:"swap_fees"`
+	SuperfluidAPR poolDataRangeWire `json:"superfluid"`
+	OsmosisAPR    poolDataRangeWire `json:"osmosis"`
+	BoostAPR      poolDataRangeWire `json:"boost"`
+	TotalAPR      poolDataRangeWire `json:"total_apr"`
+	IsStale       bool              `json:"is_stale,omitzero"`
+	IsError       bool              `json:"is_error,omitzero"`
+}
+
+var aprStatusWrapMarshaler = json.MarshalToFunc(func(enc *jsontext.Encoder, v passthroughdomain.PoolAPRDataStatusWrap) error {
+	return json.MarshalEncode(enc, poolAPRStatusWire{
+		SwapFees:      poolDataRangeWire{Lower: v.SwapFees.Lower, Upper: v.SwapFees.Upper},
+		SuperfluidAPR: poolDataRangeWire{Lower: v.SuperfluidAPR.Lower, Upper: v.SuperfluidAPR.Upper},
+		OsmosisAPR:    poolDataRangeWire{Lower: v.OsmosisAPR.Lower, Upper: v.OsmosisAPR.Upper},
+		BoostAPR:      poolDataRangeWire{Lower: v.BoostAPR.Lower, Upper: v.BoostAPR.Upper},
+		TotalAPR:      poolDataRangeWire{Lower: v.TotalAPR.Lower, Upper: v.TotalAPR.Upper},
+		IsStale:       v.IsStale,
+		IsError:       v.IsError,
+	}, v1LeafOptions)
+})
+
+type poolFeesStatusWire struct {
+	Volume24h      float64 `json:"volume_24h"`
+	Volume7d       float64 `json:"volume_7d"`
+	FeesSpent24h   float64 `json:"fees_spent_24h"`
+	FeesSpent7d    float64 `json:"fees_spent_7d"`
+	FeesPercentage string  `json:"fees_percentage"`
+	IsStale        bool    `json:"is_stale,omitzero"`
+	IsError        bool    `json:"is_error,omitzero"`
+}
+
+var feesStatusWrapMarshaler = json.MarshalToFunc(func(enc *jsontext.Encoder, v passthroughdomain.PoolFeesDataStatusWrap) error {
+	return json.MarshalEncode(enc, poolFeesStatusWire{
+		Volume24h:      v.Volume24h,
+		Volume7d:       v.Volume7d,
+		FeesSpent24h:   v.FeesSpent24h,
+		FeesSpent7d:    v.FeesSpent7d,
+		FeesPercentage: v.FeesPercentage,
+		IsStale:        v.IsStale,
+		IsError:        v.IsError,
+	}, v1LeafOptions)
+})
+
+// MarshalResponseWrite encodes v into w using the production Echo response options.
+func MarshalResponseWrite(w io.Writer, v any) error {
+	return json.MarshalWrite(w, v, responseOptions)
+}
+
+// StreamJSON writes an HTTP JSON response directly through a pooled 32 KiB writer, avoiding
+// multi-megabyte per-request response buffers and slow-client heap retention.
+//
+// Callers must validate inputs and fallible encodings before calling StreamJSON because headers
+// and status are committed before write runs. If write or flush fails mid-stream, StreamJSON skips
+// flushing any partial buffer and panics with http.ErrAbortHandler so net/http resets the
+// connection rather than delivering a truncated 200 OK body with a valid end-of-stream marker.
+func StreamJSON(c echo.Context, status int, write func(io.Writer) error) error {
+	res := c.Response()
+	res.Header().Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+	res.WriteHeader(status)
+
+	bw, ok := streamWriterPool.Get().(*bufio.Writer)
+	if !ok {
+		bw = bufio.NewWriterSize(res, streamWriterBufferBytes)
+	} else {
+		bw.Reset(res)
+	}
+	writeErr := write(bw)
+	if writeErr != nil {
+		bw.Reset(io.Discard)
+		streamWriterPool.Put(bw)
+		panic(http.ErrAbortHandler)
+	}
+	flushErr := bw.Flush()
+	bw.Reset(io.Discard)
+	streamWriterPool.Put(bw)
+	if flushErr != nil {
+		panic(http.ErrAbortHandler)
+	}
+	return nil
 }
 
 // JSONSerializer is an echo.JSONSerializer backed by encoding/json/v2.

@@ -2,7 +2,6 @@ package datafetchers
 
 import (
 	"errors"
-	"fmt"
 	"time"
 
 	"github.com/osmosis-labs/sqs/log"
@@ -53,8 +52,20 @@ func (p *MapIntervalFetcher[K, V]) GetByKey(key K) (V, time.Time, bool, error) {
 	value, ok := resultMap[key]
 	if !ok {
 		var zeroValue V
-		return zeroValue, lastRetrievedTime, isStale, fmt.Errorf("%w: %v", ErrKeyNotFound, key)
+		return zeroValue, lastRetrievedTime, isStale, ErrKeyNotFound
 	}
 
 	return value, lastRetrievedTime, isStale, nil
+}
+
+// GetSnapshot returns the current read-only map snapshot, its retrieval time, whether it is stale,
+// and any fetch error in a single lock acquisition. Callers looking up many keys should prefer this
+// over repeated GetByKey calls.
+func (p *MapIntervalFetcher[K, V]) GetSnapshot() (map[K]V, time.Time, bool, error) {
+	resultMap, lastRetrievedTime, err := p.IntervalFetcher.Get()
+	isStale := time.Since(lastRetrievedTime) > 2*p.interval
+	if err != nil {
+		return nil, lastRetrievedTime, isStale, err
+	}
+	return resultMap, lastRetrievedTime, isStale, nil
 }

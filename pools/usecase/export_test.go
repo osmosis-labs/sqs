@@ -2,7 +2,7 @@ package usecase
 
 import (
 	"github.com/osmosis-labs/osmosis/osmomath"
-	"github.com/osmosis-labs/sqs/domain"
+	sqspassthroughdomain "github.com/osmosis-labs/osmosis/v31/ingest/types/passthroughdomain"
 	ingesttypes "github.com/osmosis-labs/sqs/ingest/types"
 
 	"github.com/osmosis-labs/osmosis/v31/x/gamm/types"
@@ -12,11 +12,28 @@ import (
 
 type PoolsUsecase = poolsUseCase
 
-var GetPoolsSortFuncs = getPoolsSortFuncs
+type IncentivesSnapshot = incentivesSnapshot
 
 const (
 	OriginalOrderbookAddress = "original-address"
 )
+
+func BuildPoolSortComparator(field string, desc bool) (func(a, b ingesttypes.PoolI) int, bool) {
+	return buildPoolSortComparator(field, desc, &incentivesSnapshot{})
+}
+
+func (p *poolsUseCase) NewIncentivesSnapshot(needAPR, needFees bool) *IncentivesSnapshot {
+	snap := p.newIncentivesSnapshot(needAPR, needFees)
+	return &snap
+}
+
+func (s *IncentivesSnapshot) GetAPR(pool ingesttypes.PoolI) sqspassthroughdomain.PoolAPRDataStatusWrap {
+	return s.getAPR(pool)
+}
+
+func (s *IncentivesSnapshot) GetFees(pool ingesttypes.PoolI) sqspassthroughdomain.PoolFeesDataStatusWrap {
+	return s.getFees(pool)
+}
 
 func (p *poolsUseCase) ProcessOrderbookPoolIDForBaseQuote(baseDenom, quoteDenom string, poolID uint64, poolLiquidityCapitalization osmomath.Int, contractAddress string) (updatedBool bool, err error) {
 	return p.processOrderbookPoolIDForBaseQuote(baseDenom, quoteDenom, poolID, poolLiquidityCapitalization, contractAddress)
@@ -36,10 +53,6 @@ func (p *poolsUseCase) StoreValidOrdeBookEntry(baseDenom, quoteDenom string, poo
 func (p *poolsUseCase) StoreInvalidOrderBookEntry(baseDenom, quoteDenom string) {
 	const invalidEntryType = 1
 	p.canonicalOrderBookForBaseQuoteDenom.Store(formatBaseQuoteDenom(baseDenom, quoteDenom), invalidEntryType)
-}
-
-func (p *poolsUseCase) SetPoolAPRAndFeeDataIfConfigured(pool ingesttypes.PoolI, options domain.PoolsOptions) {
-	p.setPoolAPRAndFeeDataIfConfigured(pool, options)
 }
 
 func (p *poolsUseCase) CalcExitPool(ctx sdk.Context, pool types.CFMMPoolI, exitingSharesIn osmomath.Int, exitFee osmomath.Dec) (sdk.Coins, error) {

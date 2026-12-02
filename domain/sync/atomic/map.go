@@ -10,8 +10,8 @@ import (
 // NewMap initializes a new Map with the provided data.
 func NewMap[K comparable, V any](data map[K]V) *Map[K, V] {
 	m := &Map[K, V]{}
-	for k, v := range data {
-		m.Set(k, v)
+	if len(data) > 0 {
+		m.Store(data)
 	}
 	return m
 }
@@ -32,10 +32,10 @@ func (m *Map[K, V]) Store(data map[K]V) {
 
 	oldData, ok := m.data.Load().(map[K]V)
 	if !ok {
-		oldData = make(map[K]V)
+		oldData = nil
 	}
 
-	newData := make(map[K]V)
+	newData := make(map[K]V, len(oldData)+len(data))
 
 	maps.Copy(newData, oldData)
 
@@ -50,10 +50,10 @@ func (m *Map[K, V]) Set(id K, v V) {
 
 	oldData, ok := m.data.Load().(map[K]V)
 	if !ok {
-		oldData = make(map[K]V)
+		oldData = nil
 	}
 
-	newData := make(map[K]V)
+	newData := make(map[K]V, len(oldData)+1)
 
 	maps.Copy(newData, oldData)
 

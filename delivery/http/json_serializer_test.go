@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -14,6 +16,9 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/osmosis-labs/osmosis/osmomath"
+	"github.com/osmosis-labs/osmosis/v31/ingest/types/passthroughdomain"
+	"github.com/osmosis-labs/osmosis/v31/x/gamm/pool-models/balancer"
+	poolmanagertypes "github.com/osmosis-labs/osmosis/v31/x/poolmanager/types"
 	deliveryhttp "github.com/osmosis-labs/sqs/delivery/http"
 )
 
@@ -208,5 +213,70 @@ func TestWriteEvent(t *testing.T) {
 		require.Error(t, deliveryhttp.WriteEvent(res, map[string]any{"bad": make(chan int)}))
 		require.Zero(t, rec.Body.Len())
 		require.False(t, rec.Flushed)
+	})
+}
+
+func TestStreamJSON(t *testing.T) {
+	payload := `{"ok":true,"n":42}` + "\n"
+
+	t.Run("streams JSON response", func(t *testing.T) {
+		e := deliveryhttp.NewEcho()
+		e.GET("/", func(c echo.Context) error {
+			return deliveryhttp.StreamJSON(c, http.StatusOK, func(w io.Writer) error {
+				_, err := io.WriteString(w, payload)
+				return err
+			})
+		})
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req.Header.Set(echo.HeaderAcceptEncoding, "gzip")
+		rec := httptest.NewRecorder()
+		e.ServeHTTP(rec, req)
+
+		require.Equal(t, http.StatusOK, rec.Code)
+		require.Equal(t, echo.MIMEApplicationJSON, rec.Header().Get(echo.HeaderContentType))
+		require.Empty(t, rec.Header().Get(echo.HeaderContentEncoding))
+		require.Equal(t, payload, rec.Body.String())
+	})
+
+	t.Run("mid-stream write error aborts with ErrAbortHandler", func(t *testing.T) {
+		e := deliveryhttp.NewEcho()
+		e.GET("/", func(c echo.Context) error {
+			return deliveryhttp.StreamJSON(c, http.StatusOK, func(w io.Writer) error {
+				_, _ = io.WriteString(w, `{"partial":`)
+				return errors.New("boom")
+			})
+		})
+		rec := httptest.NewRecorder()
+
+		var panicked any
+		func() {
+			defer func() { panicked = recover() }()
+			e.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+		}()
+		require.Equal(t, http.ErrAbortHandler, panicked)
+	})
+}
+
+func TestJSONSerializer_PoolDependencyEdgeCases(t *testing.T) {
+	t.Run("balancer pool emits Address verbatim and nil TotalWeight as 18-decimal zero", func(t *testing.T) {
+		var pool poolmanagertypes.PoolI = &balancer.Pool{
+			Id:      7,
+			Address: "verbatim-address",
+		}
+		var buf bytes.Buffer
+		require.NoError(t, deliveryhttp.MarshalResponseWrite(&buf, pool))
+		require.Contains(t, buf.String(), `"address":"verbatim-address"`)
+		require.Contains(t, buf.String(), `"total_weight":"0.000000000000000000"`)
+	})
+
+	t.Run("fees_data preserves v1 HTML escaping", func(t *testing.T) {
+		fees := passthroughdomain.PoolFeesDataStatusWrap{
+			PoolFee: passthroughdomain.PoolFee{
+				FeesPercentage: "<0.1% & >0%",
+			},
+		}
+		var buf bytes.Buffer
+		require.NoError(t, deliveryhttp.MarshalResponseWrite(&buf, fees))
+		require.Contains(t, buf.String(), `"\u003c0.1% \u0026 \u003e0%"`)
 	})
 }
