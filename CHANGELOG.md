@@ -37,6 +37,10 @@ Ref: https://keepachangelog.com/en/1.0.0/
 
 ## Unreleased
 
+### Bug Fixes
+
+- The pricing worker falls back to CoinGecko again. Since v32.3.0 it priced tokens only through pools with a liquidity capitalization above `WorkerMinPoolLiquidityCap`, and pool capitalizations are computed from those prices, so after a restart every pool stayed at a zero capitalization and quotes for thinner pairs returned 404 "no candidate routes found"
+
 ## v32.3.0
 
 ### Client Breaking
