@@ -294,8 +294,13 @@ func TestUpdatePrices_FirstBlockRunsWithoutFloor(t *testing.T) {
 	}
 	pricingWorker := worker.New(tokensUsecase, USDC, floor, &log.NoOpLogger{})
 
+	// Listeners are told which run priced below the floor, so that they do not keep its prices.
+	belowFloor := make(chan bool, 2)
+	pricingWorker.RegisterListener(belowFloorListener(belowFloor))
+
 	pricingWorker.UpdatePricesSync(context.Background(), 1, denomsMetadata("a"))
 	require.Equal(t, uint64(0), <-floors)
+	require.True(t, <-belowFloor)
 
 	pricingWorker.UpdatePricesAsync(context.Background(), 1, denomsMetadata("a"))
 	select {
@@ -304,4 +309,35 @@ func TestUpdatePrices_FirstBlockRunsWithoutFloor(t *testing.T) {
 	case <-time.After(testWait):
 		t.Fatal("timed out waiting for the background run")
 	}
+	select {
+	case got := <-belowFloor:
+		require.False(t, got)
+	case <-time.After(testWait):
+		t.Fatal("timed out waiting for the background run's listener")
+	}
+}
+
+// TestUpdatePricesSync_NoFloorConfigured checks that the first block run is not reported as below
+// the floor when the worker has no floor: its prices are then the same as any other run's.
+func TestUpdatePricesSync_NoFloorConfigured(t *testing.T) {
+	tokensUsecase := &mocks.TokensUsecaseMock{
+		GetPricesFunc: func(ctx context.Context, baseDenoms []string, quoteDenoms []string, pricingSourceType domain.PricingSourceType, opts ...domain.PricingOption) (domain.PricesResult, error) {
+			return domain.PricesResult{}, nil
+		},
+	}
+	pricingWorker := worker.New(tokensUsecase, USDC, 0, &log.NoOpLogger{})
+
+	belowFloor := make(chan bool, 1)
+	pricingWorker.RegisterListener(belowFloorListener(belowFloor))
+
+	pricingWorker.UpdatePricesSync(context.Background(), 1, denomsMetadata("a"))
+	require.False(t, <-belowFloor)
+}
+
+// belowFloorListener sends, for every pricing update, whether it was priced below the worker's floor.
+type belowFloorListener chan<- bool
+
+func (l belowFloorListener) OnPricingUpdate(ctx context.Context, height uint64, metadata domain.BlockPoolMetadata, prices domain.PricesResult, quoteDenom string) error {
+	l <- metadata.PricedBelowFloor
+	return nil
 }

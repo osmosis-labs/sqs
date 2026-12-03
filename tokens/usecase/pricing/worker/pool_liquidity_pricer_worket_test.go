@@ -655,17 +655,33 @@ func (s *PoolLiquidityComputeWorkerSuite) TestRepricePoolLiquidityCap() {
 			},
 		},
 		{
-			name: "empty pool IDs -> zero capitalization",
+			// A block that changed no pool prices no denom. The pool must keep its cap.
+			name: "empty pool IDs -> no pool is repriced",
 
 			poolIDs: map[uint64]struct{}{},
 
-			existingPools:     []ingesttypes.PoolI{&mocks.MockRoutablePool{ID: defaultPoolID, Balances: sdk.NewCoins(defaultUOSMOBalance), PoolLiquidityCap: zeroCapitalization}},
-			blockPriceUpdates: defaultBlockPriceUpdates,
+			existingPools:     []ingesttypes.PoolI{&mocks.MockRoutablePool{ID: defaultPoolID, Balances: sdk.NewCoins(defaultUOSMOBalance), PoolLiquidityCap: defaultLiquidityCap}},
+			blockPriceUpdates: domain.PricesResult{},
 			quoteDenom:        USDC,
 
 			expectedLiquidityResultByID: map[uint64]liquidityResult{
 				defaultPoolID: {
-					LiquidityCap: zeroCapitalization,
+					LiquidityCap: defaultLiquidityCap,
+				},
+			},
+		},
+		{
+			name: "nil pool IDs -> no pool is repriced",
+
+			poolIDs: nil,
+
+			existingPools:     []ingesttypes.PoolI{&mocks.MockRoutablePool{ID: defaultPoolID, Balances: sdk.NewCoins(defaultUOSMOBalance), PoolLiquidityCap: defaultLiquidityCap}},
+			blockPriceUpdates: domain.PricesResult{},
+			quoteDenom:        USDC,
+
+			expectedLiquidityResultByID: map[uint64]liquidityResult{
+				defaultPoolID: {
+					LiquidityCap: defaultLiquidityCap,
 				},
 			},
 		},
@@ -685,7 +701,7 @@ func (s *PoolLiquidityComputeWorkerSuite) TestRepricePoolLiquidityCap() {
 			poolLiquidityPricerWorker := worker.NewPoolLiquidityWorker(nil, nil, poolHandlerMock, liquidityPricer, &log.NoOpLogger{})
 
 			// System under test
-			err := poolLiquidityPricerWorker.RepricePoolLiquidityCap(tt.poolIDs, tt.blockPriceUpdates, USDC)
+			err := poolLiquidityPricerWorker.RepricePoolLiquidityCap(tt.poolIDs, tt.blockPriceUpdates, tt.quoteDenom)
 
 			// Check the result
 			if tt.expectError != nil {
@@ -859,4 +875,69 @@ func (s *PoolLiquidityComputeWorkerSuite) TestRepricePoolLiquidityCap_UsesLastKn
 		s.Require().Equal(defaultLiquidityCap.String(), pool.GetLiquidityCap().String())
 		s.Require().Equal(worker.FormatLiquidityCapErrorStr(UOSMO), pool.GetLiquidityCapError())
 	})
+
+	s.Run("prices of a run below the floor set the caps of that run only", func() {
+		pool := newPool()
+		pricerWorker, _ := setup(pool)
+
+		s.Require().NoError(pricerWorker.RepricePoolLiquidityCapUnfloored(poolIDs, defaultBlockPriceUpdates, USDC))
+		s.Require().Equal(defaultLiquidityCap.Add(defaultLiquidityCap).String(), pool.GetLiquidityCap().String())
+		s.Require().Empty(pool.GetLiquidityCapError())
+
+		// The floored run does not price OSMO. Its unfloored price is not used.
+		s.Require().NoError(pricerWorker.RepricePoolLiquidityCap(poolIDs, pricesWithoutOSMO, USDC))
+		s.Require().Equal(defaultLiquidityCap.String(), pool.GetLiquidityCap().String())
+		s.Require().Equal(worker.FormatLiquidityCapErrorStr(UOSMO), pool.GetLiquidityCapError())
+	})
+
+	s.Run("a block without pools keeps its prices and reprices nothing", func() {
+		pool := newPool()
+		pricerWorker, _ := setup(pool)
+
+		// A pricing run can price denoms for a block that changed no pool, when the work of
+		// a failed run is retried with it.
+		s.Require().NoError(pricerWorker.RepricePoolLiquidityCap(nil, defaultBlockPriceUpdates, USDC))
+		s.Require().True(pool.GetLiquidityCap().IsNil() || pool.GetLiquidityCap().IsZero())
+
+		s.Require().NoError(pricerWorker.RepricePoolLiquidityCap(poolIDs, pricesWithoutOSMO, USDC))
+		s.Require().Equal(defaultLiquidityCap.Add(defaultLiquidityCap).String(), pool.GetLiquidityCap().String())
+		s.Require().Empty(pool.GetLiquidityCapError())
+	})
+}
+
+// TestOnPricingUpdate_BlockWithoutPoolsKeepsCaps checks, with the pools use case and not its mock,
+// that the pricing update of a block that changed no pool leaves every pool's liquidity cap as it
+// was. Such a block prices no denom. The pools use case reads a nil pool ID filter as "no filter",
+// so the update once repriced every pool with no prices and set all caps to zero.
+func (s *PoolLiquidityComputeWorkerSuite) TestOnPricingUpdate_BlockWithoutPoolsKeepsCaps() {
+	mainnetUsecase := s.SetupRouterAndPoolsUsecase(s.SetupMainnetState())
+
+	pools, _, err := mainnetUsecase.Pools.GetPools()
+	s.Require().NoError(err)
+	s.Require().NotEmpty(pools)
+
+	capsBefore := make(map[uint64]string, len(pools))
+	withPositiveCap := 0
+	for _, pool := range pools {
+		capsBefore[pool.GetId()] = pool.GetLiquidityCap().String()
+		if pool.GetLiquidityCap().IsPositive() {
+			withPositiveCap++
+		}
+	}
+	s.Require().Positive(withPositiveCap)
+
+	liquidityPricer := worker.NewLiquidityPricer(USDC, mocks.SetupMockScalingFactorCbFromMap(defaultScalingFactorMap))
+	pricerWorker := worker.NewPoolLiquidityWorker(mainnetUsecase.Tokens, mainnetUsecase.Tokens, mainnetUsecase.Pools, liquidityPricer, &log.NoOpLogger{})
+
+	for _, poolIDs := range []map[uint64]struct{}{nil, {}} {
+		err := pricerWorker.OnPricingUpdate(context.Background(), defaultHeight, domain.BlockPoolMetadata{PoolIDs: poolIDs}, domain.PricesResult{}, USDC)
+		s.Require().NoError(err)
+
+		poolsAfter, _, err := mainnetUsecase.Pools.GetPools()
+		s.Require().NoError(err)
+		s.Require().Len(poolsAfter, len(pools))
+		for _, pool := range poolsAfter {
+			s.Require().Equal(capsBefore[pool.GetId()], pool.GetLiquidityCap().String(), "pool %d", pool.GetId())
+		}
+	}
 }

@@ -21,8 +21,16 @@ func FormatLiquidityCapErrorStr(denom string) string {
 	return formatLiquidityCapErrorStr(denom)
 }
 
+// RepricePoolLiquidityCap reprices the pools and keeps the block's prices as last known prices,
+// as a floored pricing run does.
 func (p *poolLiquidityPricerWorker) RepricePoolLiquidityCap(poolIDs map[uint64]struct{}, blockPriceUpdates domain.PricesResult, quoteDenom string) error {
-	return p.repricePoolLiquidityCap(poolIDs, blockPriceUpdates, quoteDenom)
+	return p.repricePoolLiquidityCap(poolIDs, blockPriceUpdates, quoteDenom, true)
+}
+
+// RepricePoolLiquidityCapUnfloored reprices the pools without keeping the block's prices,
+// as the first block's unfloored pricing run does.
+func (p *poolLiquidityPricerWorker) RepricePoolLiquidityCapUnfloored(poolIDs map[uint64]struct{}, blockPriceUpdates domain.PricesResult, quoteDenom string) error {
+	return p.repricePoolLiquidityCap(poolIDs, blockPriceUpdates, quoteDenom, false)
 }
 
 func (p *poolLiquidityPricerWorker) ShouldSkipDenomRepricing(denom string, updateHeight uint64) bool {

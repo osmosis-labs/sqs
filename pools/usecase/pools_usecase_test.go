@@ -1219,6 +1219,27 @@ func (s *PoolsUsecaseTestSuite) TestGetPools() {
 // TestGetPools_PoolIDNotInAndTypeFilters verifies the set-based pool ID exclusion and pool type
 // filters of GetPools: matching pools are kept, the rest dropped, duplicate filter entries change
 // nothing, and the surviving pools come back in the requested order.
+// TestGetPools_EmptyPoolIDFilterSelectsNoPool checks that a pool ID filter without IDs selects no
+// pool, whether the IDs are an empty or a nil slice. The IDs collected from an empty set are nil,
+// and a nil filter read as "no filter" returned every pool.
+func (s *PoolsUsecaseTestSuite) TestGetPools_EmptyPoolIDFilterSelectsNoPool() {
+	usecase := s.SetupRouterAndPoolsUsecase(s.SetupMainnetState())
+
+	all, total, err := usecase.Pools.GetPools()
+	s.Require().NoError(err)
+	s.Require().NotEmpty(all)
+	s.Require().Equal(uint64(len(all)), total)
+
+	for name, poolIDs := range map[string][]uint64{"nil": nil, "empty": {}} {
+		s.Run(name, func() {
+			pools, total, err := usecase.Pools.GetPools(domain.WithPoolIDFilter(poolIDs))
+			s.Require().NoError(err)
+			s.Require().Empty(pools)
+			s.Require().Zero(total)
+		})
+	}
+}
+
 func (s *PoolsUsecaseTestSuite) TestGetPools_PoolIDNotInAndTypeFilters() {
 	var (
 		balancer     = poolmanagertypes.Balancer

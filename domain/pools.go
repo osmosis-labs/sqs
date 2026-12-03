@@ -107,8 +107,15 @@ func WithMinPoolsLiquidityCap(minPoolLiquidityCap uint64) PoolsOption {
 }
 
 // WithPoolIDFilter configures the pools options with the pool ID filter.
+//
+// A nil or empty poolIDFilter selects no pool. GetPools reads a nil pool ID filter as "no filter"
+// and returns every pool, and a caller that collects the IDs from an empty set gets a nil slice,
+// so nil is stored as an empty filter.
 func WithPoolIDFilter(poolIDFilter []uint64) PoolsOption {
 	return WithNonNilFilter(func(filter *api.GetPoolsRequestFilter) {
+		if poolIDFilter == nil {
+			poolIDFilter = []uint64{}
+		}
 		filter.PoolId = poolIDFilter
 	})
 }

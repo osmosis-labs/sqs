@@ -31,6 +31,10 @@ type BlockPoolMetadata struct {
 	PoolIDs map[uint64]struct{}
 	// IsFirstBlock is true if this is the first block being processed after the ingester starts.
 	IsFirstBlock bool
+	// PricedBelowFloor is true if the prices given to the pricing update listeners with this
+	// metadata were computed with a lower min pool liquidity cap than the pricing worker's floor,
+	// as in the first block's synchronous run. The pricing worker sets it for every run.
+	PricedBelowFloor bool
 }
 
 // EndBlockProcessPlugin is a plugin that is called at the end of the block.
