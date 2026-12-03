@@ -74,6 +74,8 @@ type ingestUseCase struct {
 	// The first height observed after start-up
 	// See firstBlockPoolCountThreshold for details.
 	firstHeightAfterStartUp atomic.Uint64
+	// refusedPartialFirstBlock is set once a first block without all pools was refused.
+	refusedPartialFirstBlock atomic.Bool
 	// Wait group to wait for the first block to be processed.
 	//
 	firstBlockWg sync.WaitGroup
@@ -171,6 +173,17 @@ func (p *ingestUseCase) ProcessBlockData(ctx context.Context, height uint64, tak
 		}
 	}()
 
+	// The node sends all pools only on its own start-up and after a block that SQS failed.
+	// If SQS restarts between two blocks, the node does not notice, and SQS would get only the
+	// pools that changed since: every other pool would be missing until it changes, and the
+	// pricing of the first block would never run. So a first block that does not carry all pools
+	// is refused once, which makes the node send all of them with the next block. It is refused
+	// only once, so a chain with fewer pools than the threshold still starts.
+	if p.firstHeightAfterStartUp.Load() == 0 && len(poolData) <= firstBlockPoolCountThreshold && p.lastProcessedHeight.Load() == 0 && p.refusedPartialFirstBlock.CompareAndSwap(false, true) {
+		p.logger.Info("refusing a partial first block to make the node send all pools", zap.Uint64("height", height), zap.Int("num_pools", len(poolData)))
+		return fmt.Errorf("block %d is the first after start-up but carries %d pools, not all of them: waiting for the node to send all pools", height, len(poolData))
+	}
+
 	if p.firstHeightAfterStartUp.Load() == 0 && len(poolData) > firstBlockPoolCountThreshold {
 		p.logger.Info("setting first block height", zap.Uint64("height", height))
 		p.firstHeightAfterStartUp.Store(height)
@@ -235,17 +248,21 @@ func (p *ingestUseCase) ProcessBlockData(ctx context.Context, height uint64, tak
 		// timeout. Blocks arriving meanwhile are merged by the ingest handler's queue.
 		p.defaultQuotePriceUpdateWorker.UpdatePricesSync(ctx, height, uniqueBlockPoolMetadata)
 
-		// Completely reprice the pool liquidity for the first block asyncronously
-		// second time.
-		// This is necessary because the initial pricing is computed within min liquidity capitalization.
-		// That results in a suboptimal price.
-		p.defaultQuotePriceUpdateWorker.UpdatePricesAsync(ctx, height, uniqueBlockPoolMetadata)
-
 		// Recompute search data given the availability of pool liquidity pricing.
+		// This must happen before the background run below: candidate route search reads the
+		// pool liquidity caps from the search data, not from the pools. With the search data of
+		// before the synchronous run, every cap is still zero, the worker's min liquidity floor
+		// skips the pools, and the background run writes zero caps back.
 		if err := p.candidateRouteSearchWorker.ComputeSearchDataSync(ctx, height, uniqueBlockPoolMetadata); err != nil {
 			p.logger.Error("failed to compute search data", zap.Error(err))
 			return err
 		}
+
+		// Completely reprice the pool liquidity for the first block asyncronously
+		// second time.
+		// This is necessary because the initial pricing is computed without the min liquidity
+		// capitalization floor. That results in a suboptimal price.
+		p.defaultQuotePriceUpdateWorker.UpdatePricesAsync(ctx, height, uniqueBlockPoolMetadata)
 	} else {
 		// Wait for the first block to be processed before
 		// updating the prices for the next block.

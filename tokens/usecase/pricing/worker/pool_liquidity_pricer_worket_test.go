@@ -728,7 +728,8 @@ func (h *replacingPoolHandler) GetPools(opts ...domain.PoolsOption) ([]ingesttyp
 }
 
 // TestRepricePoolLiquidityCap_KeepsNewerPool checks that repricing doesn't put an older
-// version of a pool back over one a later block stored while it was being priced.
+// version of a pool back over one a later block stored while it was being priced, and that
+// it prices the newer version, which ingest stored with the older version's cap.
 func (s *PoolLiquidityComputeWorkerSuite) TestRepricePoolLiquidityCap_KeepsNewerPool() {
 	older := &mocks.MockRoutablePool{ID: defaultPoolID, Balances: sdk.NewCoins(defaultUOSMOBalance)}
 	newer := &mocks.MockRoutablePool{ID: defaultPoolID, Balances: sdk.NewCoins(defaultUOSMOBalance.AddAmount(defaultLiquidity))}
@@ -743,8 +744,15 @@ func (s *PoolLiquidityComputeWorkerSuite) TestRepricePoolLiquidityCap_KeepsNewer
 	s.Require().Len(handler.Pools, 1)
 	s.Require().Same(newer, handler.Pools[0])
 
-	// The replaced pool is not elected from either.
-	s.Require().Equal([][]ingesttypes.PoolI{{}}, handler.CanonicalOrderbookUpdates)
+	// The newer version is priced from its own balances, with the same prices.
+	expectedCap, expectedCapErr := liquidityPricer.PriceBalances(newer.Balances, defaultBlockPriceUpdates)
+	s.Require().True(expectedCap.IsPositive())
+	s.Require().True(expectedCap.GT(older.GetLiquidityCap()))
+	s.Require().Equal(expectedCap.String(), newer.GetLiquidityCap().String())
+	s.Require().Equal(expectedCapErr, newer.GetLiquidityCapError())
+
+	// The election runs on the stored, newer version only.
+	s.Require().Equal([][]ingesttypes.PoolI{{newer}}, handler.CanonicalOrderbookUpdates)
 }
 
 // TestRepricePoolLiquidityCap_UpdatesCanonicalOrderbooksWithoutStoring checks that repricing sets the

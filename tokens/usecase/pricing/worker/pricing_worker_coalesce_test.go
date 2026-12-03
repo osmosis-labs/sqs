@@ -274,3 +274,34 @@ func TestUpdatePricesSync_WaitsForRunningUpdate(t *testing.T) {
 	eventuallyHeights(t, listener, []uint64{1, 2, 2})
 	require.Equal(t, 1, pricing.maxConcurrent())
 }
+
+// TestUpdatePrices_FirstBlockRunsWithoutFloor checks that the synchronous first block run prices
+// without the worker's min liquidity floor, since no pool has a liquidity cap yet, and that the
+// background runs keep the floor.
+func TestUpdatePrices_FirstBlockRunsWithoutFloor(t *testing.T) {
+	const floor uint64 = 1000
+
+	floors := make(chan uint64, 2)
+	tokensUsecase := &mocks.TokensUsecaseMock{
+		GetPricesFunc: func(ctx context.Context, baseDenoms []string, quoteDenoms []string, pricingSourceType domain.PricingSourceType, opts ...domain.PricingOption) (domain.PricesResult, error) {
+			var options domain.PricingOptions
+			for _, opt := range opts {
+				opt(&options)
+			}
+			floors <- options.MinPoolLiquidityCap
+			return domain.PricesResult{}, nil
+		},
+	}
+	pricingWorker := worker.New(tokensUsecase, USDC, floor, &log.NoOpLogger{})
+
+	pricingWorker.UpdatePricesSync(context.Background(), 1, denomsMetadata("a"))
+	require.Equal(t, uint64(0), <-floors)
+
+	pricingWorker.UpdatePricesAsync(context.Background(), 1, denomsMetadata("a"))
+	select {
+	case got := <-floors:
+		require.Equal(t, floor, got)
+	case <-time.After(testWait):
+		t.Fatal("timed out waiting for the background run")
+	}
+}

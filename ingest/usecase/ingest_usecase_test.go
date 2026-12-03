@@ -518,6 +518,9 @@ func (s *IngestUseCaseTestSuite) TestCallUpdateAssetsAtHeightIntervalSync() {
 			)
 			s.Require().NoError(err)
 
+			// The first block after start-up carries no pools, so it is refused once and does not count.
+			s.Require().Error(ingester.ProcessBlockData(context.TODO(), 1, nil, nil))
+
 			for height := 0; height < tt.wantCallCount; height++ {
 				err = ingester.ProcessBlockData(context.TODO(), uint64(height)+1, nil, nil)
 				s.Require().NoError(err)

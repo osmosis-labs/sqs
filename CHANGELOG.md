@@ -37,6 +37,12 @@ Ref: https://keepachangelog.com/en/1.0.0/
 
 ## Unreleased
 
+### Bug Fixes
+
+- SQS refuses, once, a first block after start-up that does not carry all pools. The node sends all pools only on its own start-up or after a failed block, so an SQS restarted between two blocks got only the changed pools: every other pool was missing, the first block pricing never ran, and `/router/quote` answered with 404 "no candidate routes found". The refusal makes the node send all pools with the next block
+- The first block's synchronous pricing run prices without `worker-min-pool-liquidity-cap`, since no pool has a liquidity cap yet; the first block's background run, queued after the search data is recomputed from the new caps, keeps the floor
+- The pool liquidity pricer also prices the newer version of a pool that a later block stored while it was pricing. Since #738 it only set the cap on the version it had read, so that version's cap was lost
+
 ## v32.3.0
 
 ### Client Breaking

@@ -16,6 +16,7 @@ import (
 	"github.com/osmosis-labs/sqs/domain/mvc"
 	stdosmomath "github.com/osmosis-labs/sqs/domain/osmomath"
 	"github.com/osmosis-labs/sqs/domain/recovery"
+	ingesttypes "github.com/osmosis-labs/sqs/ingest/types"
 	"github.com/osmosis-labs/sqs/log"
 	"go.uber.org/zap"
 )
@@ -313,26 +314,53 @@ func (p *poolLiquidityPricerWorker) repricePoolLiquidityCap(poolIDs map[uint64]s
 		return err
 	}
 
-	for i, pool := range pools {
-		balances := pool.GetSQSPoolModel().Balances
-
-		poolLiquidityCapitalization, poolLiquidityCapError := p.liquidityPricer.PriceBalances(balances, blockPriceUpdates)
-
-		// Update the liquidity capitalization and error (if any)
-		pools[i].SetLiquidityCap(poolLiquidityCapitalization)
-		pools[i].SetLiquidityCapError(poolLiquidityCapError)
-	}
+	p.setLiquidityCaps(pools, blockPriceUpdates)
 
 	// The pricer never writes the pool map. Pricing runs alongside ingest, so a later block may
 	// have stored a newer version of a pool while it was being priced, and storing the version
 	// read above would put its older balances back. SetLiquidityCap and SetLiquidityCapError
-	// above already mutate the pool object that is stored, so for a pool that is still current
-	// there is nothing to write. The one thing left to do is the canonical orderbook election,
-	// which uses the new liquidity caps; it skips a pool that was replaced meanwhile, as the
-	// block that replaced it reprices it.
-	p.poolHandler.UpdateCanonicalOrderbooks(pools)
+	// above mutate the pool object that was stored when it was read.
+	//
+	// A pool that was replaced meanwhile must still get its cap: ingest gives a new version the
+	// cap of the version it replaces, which the pricer had not set yet. A pool that changes in
+	// almost every block is replaced before every run finishes, so without this its cap would
+	// stay at its value from start-up, zero, and routes and prices that need it would fail.
+	// So the newer version is priced with the same prices. Its balances are newer than the
+	// prices, as for any pool, and the run of the block that replaced it reprices it again.
+	current, _, err := p.poolHandler.GetPools(domain.WithPoolIDFilter(blockPoolIDs))
+	if err != nil {
+		return err
+	}
+
+	priced := make(map[uint64]ingesttypes.PoolI, len(pools))
+	for _, pool := range pools {
+		priced[pool.GetId()] = pool
+	}
+
+	replaced := make([]ingesttypes.PoolI, 0, len(current))
+	for _, pool := range current {
+		if priced[pool.GetId()] != pool {
+			replaced = append(replaced, pool)
+		}
+	}
+
+	p.setLiquidityCaps(replaced, blockPriceUpdates)
+
+	// The canonical orderbook election uses the new liquidity caps. It skips a pool replaced
+	// again since the read above; the run of the block that replaced it elects it.
+	p.poolHandler.UpdateCanonicalOrderbooks(current)
 
 	return nil
+}
+
+// setLiquidityCaps sets the liquidity capitalization of each pool, and its error if any, from its balances.
+func (p *poolLiquidityPricerWorker) setLiquidityCaps(pools []ingesttypes.PoolI, blockPriceUpdates domain.PricesResult) {
+	for _, pool := range pools {
+		poolLiquidityCapitalization, poolLiquidityCapError := p.liquidityPricer.PriceBalances(pool.GetSQSPoolModel().Balances, blockPriceUpdates)
+
+		pool.SetLiquidityCap(poolLiquidityCapitalization)
+		pool.SetLiquidityCapError(poolLiquidityCapError)
+	}
 }
 
 // RegisterListener implements PoolLiquidityPricerWorker.
