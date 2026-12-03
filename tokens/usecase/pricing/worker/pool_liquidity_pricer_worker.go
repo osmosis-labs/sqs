@@ -46,7 +46,31 @@ type poolLiquidityPricerWorker struct {
 	// height might arrive before a pricing update for an earlier height. This map is used to ensure that
 	// the latest height pricing update for a denom is used.
 	latestHeightForDenom sync.Map
+
+	// lastKnownPricesMu guards lastKnownPrices.
+	lastKnownPricesMu sync.Mutex
+	// lastKnownPrices holds the last non-zero price of each denom in the default quote denom,
+	// keyed by denom. Pool liquidity caps use it for a denom that a block's pricing run did not
+	// price. It holds at most one entry per denom ever priced.
+	lastKnownPrices map[string]lastKnownPrice
+	// now returns the current time. Tests replace it.
+	now func() time.Time
 }
+
+// lastKnownPrice is a denom's last non-zero price and when it was computed.
+type lastKnownPrice struct {
+	price osmomath.BigDec
+	at    time.Time
+}
+
+// lastKnownPriceMaxAge is how long a denom's last known price stands in for a missing one.
+//
+// A block's pricing run can fail to price a denom for a while, for example when its routes go
+// through pools whose caps are not known yet. Without a price the denom adds nothing to the caps
+// of its pools, and pools with a zero cap fall below the pricing floor, so its routes fail again:
+// the caps would stay at zero. The last known price breaks that loop. Past this age the denom is
+// treated as unpriced again, so a token that lost all its routes stops counting.
+const lastKnownPriceMaxAge = time.Hour
 
 func NewPoolLiquidityWorker(
 	tokensUsecase mvc.TokensUsecase,
@@ -67,6 +91,9 @@ func NewPoolLiquidityWorker(
 		logger: logger,
 
 		latestHeightForDenom: sync.Map{},
+
+		lastKnownPrices: make(map[string]lastKnownPrice),
+		now:             time.Now,
 	}
 }
 
@@ -98,7 +125,7 @@ func (p *poolLiquidityPricerWorker) OnPricingUpdate(ctx context.Context, height 
 
 		// Note: the error is propagated to the caller because
 		// the callee only errors on fatal issues that should invalidate health check.
-		err = p.repricePoolLiquidityCap(blockPoolMetadata.PoolIDs, baseDenomPriceUpdates)
+		err = p.repricePoolLiquidityCap(blockPoolMetadata.PoolIDs, baseDenomPriceUpdates, quoteDenom)
 	})
 
 	// Wait for goroutines to finish processing.
@@ -305,16 +332,23 @@ func (p *poolLiquidityPricerWorker) hasLaterUpdateThanHeight(denom string, heigh
 }
 
 // repricePoolLiquidityCap reprices pool liquidity capitalization for the given poolIDs, block price updates and quote denom.
-// If fails to retrieve price for one of the denoms in balances, the liquidity capitalization for that denom would be zero.
-func (p *poolLiquidityPricerWorker) repricePoolLiquidityCap(poolIDs map[uint64]struct{}, blockPriceUpdates domain.PricesResult) error {
+// A denom that the block's prices miss is priced at its last known price, if it has one no older than
+// lastKnownPriceMaxAge. Otherwise the liquidity capitalization for that denom is zero.
+func (p *poolLiquidityPricerWorker) repricePoolLiquidityCap(poolIDs map[uint64]struct{}, blockPriceUpdates domain.PricesResult, quoteDenom string) error {
 	blockPoolIDs := slices.Collect(maps.Keys(poolIDs))
+
+	now := time.Now()
+	if p.now != nil {
+		now = p.now()
+	}
+	p.recordLastKnownPrices(blockPriceUpdates, quoteDenom, now)
 
 	pools, _, err := p.poolHandler.GetPools(domain.WithPoolIDFilter(blockPoolIDs))
 	if err != nil {
 		return err
 	}
 
-	p.setLiquidityCaps(pools, blockPriceUpdates)
+	p.setLiquidityCaps(pools, p.withLastKnownPrices(pools, blockPriceUpdates, quoteDenom, now))
 
 	// The pricer never writes the pool map. Pricing runs alongside ingest, so a later block may
 	// have stored a newer version of a pool while it was being priced, and storing the version
@@ -344,7 +378,7 @@ func (p *poolLiquidityPricerWorker) repricePoolLiquidityCap(poolIDs map[uint64]s
 		}
 	}
 
-	p.setLiquidityCaps(replaced, blockPriceUpdates)
+	p.setLiquidityCaps(replaced, p.withLastKnownPrices(replaced, blockPriceUpdates, quoteDenom, now))
 
 	// The canonical orderbook election uses the new liquidity caps. It skips a pool replaced
 	// again since the read above; the run of the block that replaced it elects it.
@@ -361,6 +395,74 @@ func (p *poolLiquidityPricerWorker) setLiquidityCaps(pools []ingesttypes.PoolI, 
 		pool.SetLiquidityCap(poolLiquidityCapitalization)
 		pool.SetLiquidityCapError(poolLiquidityCapError)
 	}
+}
+
+// recordLastKnownPrices keeps the non-zero prices in the quote denom from the block's prices.
+func (p *poolLiquidityPricerWorker) recordLastKnownPrices(blockPriceUpdates domain.PricesResult, quoteDenom string, now time.Time) {
+	p.lastKnownPricesMu.Lock()
+	defer p.lastKnownPricesMu.Unlock()
+
+	if p.lastKnownPrices == nil {
+		p.lastKnownPrices = make(map[string]lastKnownPrice)
+	}
+
+	for denom := range blockPriceUpdates {
+		price := blockPriceUpdates.GetPriceForDenom(denom, quoteDenom)
+		if price.IsNil() || !price.IsPositive() {
+			continue
+		}
+		p.lastKnownPrices[denom] = lastKnownPrice{price: price, at: now}
+	}
+}
+
+// withLastKnownPrices returns the block's prices with the last known price added for every denom
+// held by the pools that the block's prices miss, if that price is no older than lastKnownPriceMaxAge.
+// It never changes blockPriceUpdates, which other listeners read at the same time: when a price is
+// added, it returns a copy.
+func (p *poolLiquidityPricerWorker) withLastKnownPrices(pools []ingesttypes.PoolI, blockPriceUpdates domain.PricesResult, quoteDenom string, now time.Time) domain.PricesResult {
+	p.lastKnownPricesMu.Lock()
+	defer p.lastKnownPricesMu.Unlock()
+
+	var prices domain.PricesResult
+	for _, pool := range pools {
+		for _, balance := range pool.GetSQSPoolModel().Balances {
+			denom := balance.Denom
+			if price := blockPriceUpdates.GetPriceForDenom(denom, quoteDenom); !price.IsNil() && price.IsPositive() {
+				continue
+			}
+			if prices != nil && prices.GetPriceForDenom(denom, quoteDenom).IsPositive() {
+				continue
+			}
+
+			known, ok := p.lastKnownPrices[denom]
+			if !ok {
+				continue
+			}
+			if now.Sub(known.at) > lastKnownPriceMaxAge {
+				delete(p.lastKnownPrices, denom)
+				continue
+			}
+
+			if prices == nil {
+				prices = make(domain.PricesResult, len(blockPriceUpdates)+1)
+				maps.Copy(prices, blockPriceUpdates)
+			}
+			// The quote map of the denom may be shared with blockPriceUpdates: copy it before adding.
+			quotePrices := maps.Clone(prices[denom])
+			if quotePrices == nil {
+				quotePrices = make(map[string]domain.PriceResult, 1)
+			}
+			quotePrices[quoteDenom] = domain.NewPriceResult(known.price.Clone(), nil)
+			prices[denom] = quotePrices
+
+			domain.SQSPoolLiquidityLastKnownPriceCounter.Inc()
+		}
+	}
+
+	if prices == nil {
+		return blockPriceUpdates
+	}
+	return prices
 }
 
 // RegisterListener implements PoolLiquidityPricerWorker.

@@ -42,6 +42,7 @@ Ref: https://keepachangelog.com/en/1.0.0/
 - SQS refuses, once, a first block after start-up that does not carry all pools. The node sends all pools only on its own start-up or after a failed block, so an SQS restarted between two blocks got only the changed pools: every other pool was missing, the first block pricing never ran, and `/router/quote` answered with 404 "no candidate routes found". The refusal makes the node send all pools with the next block
 - The first block's synchronous pricing run prices without `worker-min-pool-liquidity-cap`, since no pool has a liquidity cap yet; the first block's background run, queued after the search data is recomputed from the new caps, keeps the floor
 - The pool liquidity pricer also prices the newer version of a pool that a later block stored while it was pricing. Since #738 it only set the cap on the version it had read, so that version's cap was lost
+- Pool liquidity caps no longer drop to zero when a block's pricing run misses a denom: the denom is priced at its last known price, if it is at most one hour old. Since #741 the pricing worker no longer falls back to CoinGecko, so a missing price set the caps of the denom's pools to zero, which dropped them below the pricing floor and kept the denom unpriced: after a restart, caps were set and then reset to zero. New counter `sqs_pool_liquidity_last_known_price_total`
 
 ## v32.3.0
 
