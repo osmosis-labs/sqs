@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	sdk "github.com/cosmos/cosmos-sdk/types"
 	"github.com/osmosis-labs/osmosis/osmomath"
@@ -684,7 +685,7 @@ func (s *PoolLiquidityComputeWorkerSuite) TestRepricePoolLiquidityCap() {
 			poolLiquidityPricerWorker := worker.NewPoolLiquidityWorker(nil, nil, poolHandlerMock, liquidityPricer, &log.NoOpLogger{})
 
 			// System under test
-			err := poolLiquidityPricerWorker.RepricePoolLiquidityCap(tt.poolIDs, tt.blockPriceUpdates)
+			err := poolLiquidityPricerWorker.RepricePoolLiquidityCap(tt.poolIDs, tt.blockPriceUpdates, USDC)
 
 			// Check the result
 			if tt.expectError != nil {
@@ -728,7 +729,8 @@ func (h *replacingPoolHandler) GetPools(opts ...domain.PoolsOption) ([]ingesttyp
 }
 
 // TestRepricePoolLiquidityCap_KeepsNewerPool checks that repricing doesn't put an older
-// version of a pool back over one a later block stored while it was being priced.
+// version of a pool back over one a later block stored while it was being priced, and that
+// it prices the newer version, which ingest stored with the older version's cap.
 func (s *PoolLiquidityComputeWorkerSuite) TestRepricePoolLiquidityCap_KeepsNewerPool() {
 	older := &mocks.MockRoutablePool{ID: defaultPoolID, Balances: sdk.NewCoins(defaultUOSMOBalance)}
 	newer := &mocks.MockRoutablePool{ID: defaultPoolID, Balances: sdk.NewCoins(defaultUOSMOBalance.AddAmount(defaultLiquidity))}
@@ -737,14 +739,21 @@ func (s *PoolLiquidityComputeWorkerSuite) TestRepricePoolLiquidityCap_KeepsNewer
 	liquidityPricer := worker.NewLiquidityPricer(USDC, mocks.SetupMockScalingFactorCbFromMap(defaultScalingFactorMap))
 	pricerWorker := worker.NewPoolLiquidityWorker(nil, nil, handler, liquidityPricer, &log.NoOpLogger{})
 
-	err := pricerWorker.RepricePoolLiquidityCap(map[uint64]struct{}{defaultPoolID: {}}, defaultBlockPriceUpdates)
+	err := pricerWorker.RepricePoolLiquidityCap(map[uint64]struct{}{defaultPoolID: {}}, defaultBlockPriceUpdates, USDC)
 	s.Require().NoError(err)
 
 	s.Require().Len(handler.Pools, 1)
 	s.Require().Same(newer, handler.Pools[0])
 
-	// The replaced pool is not elected from either.
-	s.Require().Equal([][]ingesttypes.PoolI{{}}, handler.CanonicalOrderbookUpdates)
+	// The newer version is priced from its own balances, with the same prices.
+	expectedCap, expectedCapErr := liquidityPricer.PriceBalances(newer.Balances, defaultBlockPriceUpdates)
+	s.Require().True(expectedCap.IsPositive())
+	s.Require().True(expectedCap.GT(older.GetLiquidityCap()))
+	s.Require().Equal(expectedCap.String(), newer.GetLiquidityCap().String())
+	s.Require().Equal(expectedCapErr, newer.GetLiquidityCapError())
+
+	// The election runs on the stored, newer version only.
+	s.Require().Equal([][]ingesttypes.PoolI{{newer}}, handler.CanonicalOrderbookUpdates)
 }
 
 // TestRepricePoolLiquidityCap_UpdatesCanonicalOrderbooksWithoutStoring checks that repricing sets the
@@ -761,7 +770,7 @@ func (s *PoolLiquidityComputeWorkerSuite) TestRepricePoolLiquidityCap_UpdatesCan
 	liquidityPricer := worker.NewLiquidityPricer(USDC, mocks.SetupMockScalingFactorCbFromMap(defaultScalingFactorMap))
 	pricerWorker := worker.NewPoolLiquidityWorker(nil, nil, handler, liquidityPricer, &log.NoOpLogger{})
 
-	s.Require().NoError(pricerWorker.RepricePoolLiquidityCap(map[uint64]struct{}{defaultPoolID: {}}, defaultBlockPriceUpdates))
+	s.Require().NoError(pricerWorker.RepricePoolLiquidityCap(map[uint64]struct{}{defaultPoolID: {}}, defaultBlockPriceUpdates, USDC))
 
 	s.Require().Len(handler.Pools, 1)
 	s.Require().Same(pool, handler.Pools[0])
@@ -793,4 +802,61 @@ func (s *PoolLiquidityComputeWorkerSuite) validateLiquidityCapPools(expectedLiqu
 		s.Require().Equal(expectedLiquidityResult.LiquidityCap, pool.GetLiquidityCap())
 		s.Require().Equal(expectedLiquidityResult.LiquidityCapError, pool.GetLiquidityCapError())
 	}
+}
+
+// TestRepricePoolLiquidityCap_UsesLastKnownPrice checks that a denom the block's prices miss is
+// priced at its last known price, so a pool's cap does not drop to zero, that the block's prices
+// are not changed, and that a last known price older than the max age is not used.
+func (s *PoolLiquidityComputeWorkerSuite) TestRepricePoolLiquidityCap_UsesLastKnownPrice() {
+	poolIDs := map[uint64]struct{}{defaultPoolID: {}}
+	pricesWithoutOSMO := domain.NewPricesResult(domain.NewPriceResultEntry(ATOM, USDC, defaultPrice))
+
+	newPool := func() *mocks.MockRoutablePool {
+		return &mocks.MockRoutablePool{ID: defaultPoolID, Balances: sdk.NewCoins(defaultUOSMOBalance, defaultATOMBalance)}
+	}
+
+	setup := func(pool *mocks.MockRoutablePool) (*worker.PoolLiquidityPricerWorker, *time.Time) {
+		liquidityPricer := worker.NewLiquidityPricer(USDC, mocks.SetupMockScalingFactorCbFromMap(defaultScalingFactorMap))
+		pricerWorker := worker.NewPoolLiquidityWorker(nil, nil, &mocks.PoolHandlerMock{Pools: []ingesttypes.PoolI{pool}}, liquidityPricer, &log.NoOpLogger{})
+		now := time.Unix(1_000_000, 0)
+		pricerWorker.SetNow(func() time.Time { return now })
+		return pricerWorker, &now
+	}
+
+	s.Run("missing price uses the last known one", func() {
+		pool := newPool()
+		pricerWorker, _ := setup(pool)
+
+		s.Require().NoError(pricerWorker.RepricePoolLiquidityCap(poolIDs, defaultBlockPriceUpdates, USDC))
+		fullCap := pool.GetLiquidityCap()
+		s.Require().True(fullCap.IsPositive())
+
+		s.Require().NoError(pricerWorker.RepricePoolLiquidityCap(poolIDs, pricesWithoutOSMO, USDC))
+		s.Require().Equal(fullCap.String(), pool.GetLiquidityCap().String())
+		s.Require().Empty(pool.GetLiquidityCapError())
+
+		// The block's prices are left as they were.
+		s.Require().True(pricesWithoutOSMO.GetPriceForDenom(UOSMO, USDC).IsZero())
+	})
+
+	s.Run("no last known price leaves the denom unpriced", func() {
+		pool := newPool()
+		pricerWorker, _ := setup(pool)
+
+		s.Require().NoError(pricerWorker.RepricePoolLiquidityCap(poolIDs, pricesWithoutOSMO, USDC))
+		s.Require().Equal(defaultLiquidityCap.String(), pool.GetLiquidityCap().String())
+		s.Require().Equal(worker.FormatLiquidityCapErrorStr(UOSMO), pool.GetLiquidityCapError())
+	})
+
+	s.Run("expired last known price is not used", func() {
+		pool := newPool()
+		pricerWorker, now := setup(pool)
+
+		s.Require().NoError(pricerWorker.RepricePoolLiquidityCap(poolIDs, defaultBlockPriceUpdates, USDC))
+
+		*now = now.Add(worker.LastKnownPriceMaxAge + time.Second)
+		s.Require().NoError(pricerWorker.RepricePoolLiquidityCap(poolIDs, pricesWithoutOSMO, USDC))
+		s.Require().Equal(defaultLiquidityCap.String(), pool.GetLiquidityCap().String())
+		s.Require().Equal(worker.FormatLiquidityCapErrorStr(UOSMO), pool.GetLiquidityCapError())
+	})
 }

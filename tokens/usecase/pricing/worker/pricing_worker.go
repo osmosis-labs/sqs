@@ -114,7 +114,7 @@ func (p *pricingWorker) drainPending() {
 		}
 		p.pendingMu.Unlock()
 
-		if p.runExclusive(update.ctx, update.height, update.metadata) {
+		if p.runExclusive(update.ctx, update.height, update.metadata, p.minLiquidityCap) {
 			continue
 		}
 
@@ -183,13 +183,19 @@ func cloneBlockPoolMetadata(metadata domain.BlockPoolMetadata) domain.BlockPoolM
 
 // UpdatePricesSync implements PricingWorker.
 // It waits for any run in progress, so runs never overlap.
+//
+// Ingest calls it for the first block only, before any pool has a liquidity cap. The worker's
+// min liquidity floor would then skip every pool but the alloyed transmuters, so most tokens
+// would get no price, and pools whose denoms have no price get no cap: the floor would keep
+// itself in place. This run therefore prices without the floor. Ingest runs the first block
+// again in the background right after, with the floor and the caps this run set.
 func (p *pricingWorker) UpdatePricesSync(ctx context.Context, height uint64, uniqueBlockPoolMetaData domain.BlockPoolMetadata) {
-	p.runExclusive(ctx, height, uniqueBlockPoolMetaData)
+	p.runExclusive(ctx, height, uniqueBlockPoolMetaData, 0)
 }
 
-// runExclusive prices the update's denoms and notifies listeners, after any run in progress.
-// It reports whether prices were computed and listeners notified.
-func (p *pricingWorker) runExclusive(ctx context.Context, height uint64, uniqueBlockPoolMetaData domain.BlockPoolMetadata) (succeeded bool) {
+// runExclusive prices the update's denoms with pools of at least minLiquidityCap and notifies
+// listeners, after any run in progress. It reports whether prices were computed and listeners notified.
+func (p *pricingWorker) runExclusive(ctx context.Context, height uint64, uniqueBlockPoolMetaData domain.BlockPoolMetadata, minLiquidityCap uint64) (succeeded bool) {
 	p.computeMu.Lock()
 	defer p.computeMu.Unlock()
 
@@ -217,7 +223,7 @@ func (p *pricingWorker) runExclusive(ctx context.Context, height uint64, uniqueB
 	// so it should match the pricing floor. These prices feed pool liquidity caps, so they come from
 	// pools only: a token without one is left unpriced here, and its served price may still come from
 	// CoinGecko at request time.
-	prices, err := p.tokensUseCase.GetPrices(ctx, baseDenoms, []string{p.quoteDenom}, domain.ChainPricingSourceType, domain.WithRecomputePrices(), domain.WithMinPricingPoolLiquidityCap(p.minLiquidityCap), domain.WithNoFallback())
+	prices, err := p.tokensUseCase.GetPrices(ctx, baseDenoms, []string{p.quoteDenom}, domain.ChainPricingSourceType, domain.WithRecomputePrices(), domain.WithMinPricingPoolLiquidityCap(minLiquidityCap), domain.WithNoFallback())
 	if err != nil {
 		// Increase error counter
 		p.logger.Error(domain.SQSPricingWorkerComputeDurationMetricName, zap.Error(err), zap.Uint64("height", height))

@@ -68,6 +68,12 @@ var (
 	// update already waiting, because a pricing run was still in progress
 	SQSPricingWorkerCoalescedUpdatesMetricName = "sqs_pricing_worker_coalesced_updates_total"
 
+	// sqs_pool_liquidity_last_known_price_total
+	//
+	// counter that measures the number of times a pool liquidity cap used a denom's last known
+	// price, because the pricing run of the block had no price for it
+	SQSPoolLiquidityLastKnownPriceMetricName = "sqs_pool_liquidity_last_known_price_total"
+
 	// sqs_ingest_usecase_parse_pool_error_total
 	//
 	// counter that measures the number of errors that occur during pool parsing in ingest usecase
@@ -276,6 +282,13 @@ var (
 		prometheus.CounterOpts{
 			Name: SQSPricingWorkerCoalescedUpdatesMetricName,
 			Help: "counter that measures the number of block price updates merged into the waiting update because a pricing run was in progress",
+		},
+	)
+
+	SQSPoolLiquidityLastKnownPriceCounter = prometheus.NewCounter(
+		prometheus.CounterOpts{
+			Name: SQSPoolLiquidityLastKnownPriceMetricName,
+			Help: "counter that measures the number of times a pool liquidity cap used a denom's last known price because the block's pricing run had none",
 		},
 	)
 
@@ -507,6 +520,7 @@ func init() {
 	prometheus.MustRegister(SQSIngestHandlerProcessBlockErrorCounter)
 	prometheus.MustRegister(SQSIngestHandlerCoalescedBlocksCounter)
 	prometheus.MustRegister(SQSPricingWorkerCoalescedUpdatesCounter)
+	prometheus.MustRegister(SQSPoolLiquidityLastKnownPriceCounter)
 	prometheus.MustRegister(SQSIngestHandlerProcessOrderbookPoolErrorCounter)
 	prometheus.MustRegister(SQSTransmuterStatusQueryErrorCounter)
 	prometheus.MustRegister(SQSIngestUsecaseOrderbooksWithoutTicksGauge)
