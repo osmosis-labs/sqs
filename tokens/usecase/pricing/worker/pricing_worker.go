@@ -234,6 +234,10 @@ func (p *pricingWorker) runExclusive(ctx context.Context, height uint64, uniqueB
 		return false
 	}
 
+	// Tell listeners when the prices come from pools below the worker's floor, so that they
+	// do not keep them. The metadata is this run's copy.
+	uniqueBlockPoolMetaData.PricedBelowFloor = minLiquidityCap < p.minLiquidityCap
+
 	// Update listeners
 	for _, listener := range p.updateListeners {
 		// Ignore errors

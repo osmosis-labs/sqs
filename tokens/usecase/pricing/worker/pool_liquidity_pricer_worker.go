@@ -125,7 +125,7 @@ func (p *poolLiquidityPricerWorker) OnPricingUpdate(ctx context.Context, height 
 
 		// Note: the error is propagated to the caller because
 		// the callee only errors on fatal issues that should invalidate health check.
-		err = p.repricePoolLiquidityCap(blockPoolMetadata.PoolIDs, baseDenomPriceUpdates, quoteDenom)
+		err = p.repricePoolLiquidityCap(blockPoolMetadata.PoolIDs, baseDenomPriceUpdates, quoteDenom, !blockPoolMetadata.PricedBelowFloor)
 	})
 
 	// Wait for goroutines to finish processing.
@@ -334,14 +334,29 @@ func (p *poolLiquidityPricerWorker) hasLaterUpdateThanHeight(denom string, heigh
 // repricePoolLiquidityCap reprices pool liquidity capitalization for the given poolIDs, block price updates and quote denom.
 // A denom that the block's prices miss is priced at its last known price, if it has one no older than
 // lastKnownPriceMaxAge. Otherwise the liquidity capitalization for that denom is zero.
-func (p *poolLiquidityPricerWorker) repricePoolLiquidityCap(poolIDs map[uint64]struct{}, blockPriceUpdates domain.PricesResult, quoteDenom string) error {
-	blockPoolIDs := slices.Collect(maps.Keys(poolIDs))
-
+//
+// keepPrices is false if the block's prices were computed below the pricing worker's min pool
+// liquidity cap floor, as in the first block's synchronous run. Such prices can come from pools
+// with almost no liquidity, so they set the caps of this run only and are not kept as last known
+// prices: the floored run that follows could not replace the price of a denom it does not price.
+func (p *poolLiquidityPricerWorker) repricePoolLiquidityCap(poolIDs map[uint64]struct{}, blockPriceUpdates domain.PricesResult, quoteDenom string, keepPrices bool) error {
 	now := time.Now()
 	if p.now != nil {
 		now = p.now()
 	}
-	p.recordLastKnownPrices(blockPriceUpdates, quoteDenom, now)
+	if keepPrices {
+		p.recordLastKnownPrices(blockPriceUpdates, quoteDenom, now)
+	}
+
+	// A block that changed no pool has nothing to reprice. This must not reach GetPools:
+	// it reads a nil pool ID filter as "no filter", and the IDs collected from an empty set are
+	// nil, so every pool would be repriced with the prices of a block that priced none of them,
+	// which sets every cap to zero.
+	if len(poolIDs) == 0 {
+		return nil
+	}
+
+	blockPoolIDs := slices.Collect(maps.Keys(poolIDs))
 
 	pools, _, err := p.poolHandler.GetPools(domain.WithPoolIDFilter(blockPoolIDs))
 	if err != nil {

@@ -31,6 +31,13 @@ func (p *PoolHandlerMock) GetPools(opts ...domain.PoolsOption) ([]ingesttypes.Po
 	}
 
 	result := make([]ingesttypes.PoolI, 0)
+
+	// As in the pools use case: an empty, non-nil pool ID filter selects no pool,
+	// and a nil one is no filter.
+	if f := options.Filter; f != nil && f.PoolId != nil && len(f.PoolId) == 0 {
+		return result, 0, nil
+	}
+
 	if f := options.Filter; f != nil && len(f.PoolId) > 0 {
 		for _, id := range f.PoolId {
 			for _, pool := range p.Pools {
