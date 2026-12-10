@@ -20,8 +20,8 @@ import (
 	sdk "github.com/cosmos/cosmos-sdk/types"
 
 	"github.com/osmosis-labs/osmosis/osmomath"
-	ingesttypes "github.com/osmosis-labs/osmosis/v31/ingest/types"
-	poolmanagertypes "github.com/osmosis-labs/osmosis/v31/x/poolmanager/types"
+	ingesttypes "github.com/osmosis-labs/osmosis/v32/ingest/types"
+	poolmanagertypes "github.com/osmosis-labs/osmosis/v32/x/poolmanager/types"
 	"github.com/osmosis-labs/sqs/domain"
 	"github.com/osmosis-labs/sqs/domain/mvc"
 	sqsosmomath "github.com/osmosis-labs/sqs/domain/osmomath"
@@ -30,7 +30,7 @@ import (
 	"github.com/osmosis-labs/sqs/log"
 	"github.com/osmosis-labs/sqs/router/usecase/routertesting/parsing"
 
-	"github.com/osmosis-labs/osmosis/v31/ingest/types/proto/types"
+	"github.com/osmosis-labs/osmosis/v32/ingest/types/proto/types"
 )
 
 type ingestUseCase struct {

@@ -6,7 +6,7 @@ import (
 
 	"go.uber.org/zap"
 
-	"github.com/osmosis-labs/osmosis/v31/x/cosmwasmpool/model"
+	"github.com/osmosis-labs/osmosis/v32/x/cosmwasmpool/model"
 
 	"github.com/osmosis-labs/sqs/domain"
 	cosmwasmdomain "github.com/osmosis-labs/sqs/domain/cosmwasm"

@@ -10,7 +10,7 @@ import (
 	abcitypes "github.com/cometbft/cometbft/abci/types"
 	sdk "github.com/cosmos/cosmos-sdk/types"
 	"github.com/osmosis-labs/osmosis/osmomath"
-	poolmanagertypes "github.com/osmosis-labs/osmosis/v31/x/poolmanager/types"
+	poolmanagertypes "github.com/osmosis-labs/osmosis/v32/x/poolmanager/types"
 
 	"github.com/osmosis-labs/sqs/domain"
 	ingesttypes "github.com/osmosis-labs/sqs/ingest/types"
@@ -19,7 +19,7 @@ import (
 
 // Attributes of the token_swapped event, emitted by
 // x/poolmanager/events.EmitSwapEvent for every swap in GAMM, concentrated
-// liquidity and cosmwasm pools (osmosis v31.0.3).
+// liquidity and cosmwasm pools (osmosis v32.0.3).
 const (
 	eventTypeTokenSwapped = "token_swapped"
 	attributeSender       = "sender"

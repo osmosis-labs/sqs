@@ -8,9 +8,9 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/osmosis-labs/osmosis/v31/app"
-	osmoingesttypes "github.com/osmosis-labs/osmosis/v31/ingest/types"
-	prototypes "github.com/osmosis-labs/osmosis/v31/ingest/types/proto/types"
+	"github.com/osmosis-labs/osmosis/v32/app"
+	osmoingesttypes "github.com/osmosis-labs/osmosis/v32/ingest/types"
+	prototypes "github.com/osmosis-labs/osmosis/v32/ingest/types/proto/types"
 
 	"github.com/osmosis-labs/sqs/domain"
 	"github.com/osmosis-labs/sqs/domain/mocks"

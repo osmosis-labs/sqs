@@ -7,7 +7,7 @@ import (
 	sqsatomic "github.com/osmosis-labs/sqs/domain/sync/atomic"
 	ingesttypes "github.com/osmosis-labs/sqs/ingest/types"
 
-	osmoingesttypes "github.com/osmosis-labs/osmosis/v31/ingest/types"
+	osmoingesttypes "github.com/osmosis-labs/osmosis/v32/ingest/types"
 
 	sdk "github.com/cosmos/cosmos-sdk/types"
 )

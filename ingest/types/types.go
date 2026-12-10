@@ -11,9 +11,9 @@ import (
 	"github.com/osmosis-labs/osmosis/osmomath"
 	api "github.com/osmosis-labs/sqs/pkg/api/v1beta1/pools"
 
-	ingesttypes "github.com/osmosis-labs/osmosis/v31/ingest/types"
-	"github.com/osmosis-labs/osmosis/v31/ingest/types/passthroughdomain"
-	poolmanagertypes "github.com/osmosis-labs/osmosis/v31/x/poolmanager/types"
+	ingesttypes "github.com/osmosis-labs/osmosis/v32/ingest/types"
+	"github.com/osmosis-labs/osmosis/v32/ingest/types/passthroughdomain"
+	poolmanagertypes "github.com/osmosis-labs/osmosis/v32/x/poolmanager/types"
 
 	"cosmossdk.io/math"
 )

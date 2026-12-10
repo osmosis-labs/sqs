@@ -2,10 +2,10 @@ package usecase
 
 import (
 	"github.com/osmosis-labs/osmosis/osmomath"
-	sqspassthroughdomain "github.com/osmosis-labs/osmosis/v31/ingest/types/passthroughdomain"
+	sqspassthroughdomain "github.com/osmosis-labs/osmosis/v32/ingest/types/passthroughdomain"
 	ingesttypes "github.com/osmosis-labs/sqs/ingest/types"
 
-	"github.com/osmosis-labs/osmosis/v31/x/gamm/types"
+	"github.com/osmosis-labs/osmosis/v32/x/gamm/types"
 
 	sdk "github.com/cosmos/cosmos-sdk/types"
 )

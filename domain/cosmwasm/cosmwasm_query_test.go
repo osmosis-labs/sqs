@@ -10,8 +10,8 @@ import (
 	"google.golang.org/grpc"
 
 	"github.com/osmosis-labs/osmosis/osmomath"
-	osmojson "github.com/osmosis-labs/osmosis/v31/ingest/types/json"
-	"github.com/osmosis-labs/osmosis/v31/x/cosmwasmpool/cosmwasm/msg"
+	osmojson "github.com/osmosis-labs/osmosis/v32/ingest/types/json"
+	"github.com/osmosis-labs/osmosis/v32/x/cosmwasmpool/cosmwasm/msg"
 	cosmwasmdomain "github.com/osmosis-labs/sqs/domain/cosmwasm"
 	"github.com/osmosis-labs/sqs/domain/mocks"
 )

@@ -12,13 +12,13 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/suite"
 
-	cwpoolmodel "github.com/osmosis-labs/osmosis/v31/x/cosmwasmpool/model"
-	poolmanagertypes "github.com/osmosis-labs/osmosis/v31/x/poolmanager/types"
+	cwpoolmodel "github.com/osmosis-labs/osmosis/v32/x/cosmwasmpool/model"
+	poolmanagertypes "github.com/osmosis-labs/osmosis/v32/x/poolmanager/types"
 	ingesttypes "github.com/osmosis-labs/sqs/ingest/types"
 	"github.com/osmosis-labs/sqs/log"
 
-	"github.com/osmosis-labs/osmosis/v31/ingest/types/cosmwasmpool"
-	cltypes "github.com/osmosis-labs/osmosis/v31/x/concentrated-liquidity/types"
+	"github.com/osmosis-labs/osmosis/v32/ingest/types/cosmwasmpool"
+	cltypes "github.com/osmosis-labs/osmosis/v32/x/concentrated-liquidity/types"
 	"github.com/osmosis-labs/sqs/domain"
 	"github.com/osmosis-labs/sqs/domain/mocks"
 	orderbookdomain "github.com/osmosis-labs/sqs/domain/orderbook"

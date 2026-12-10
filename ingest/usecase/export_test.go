@@ -4,12 +4,12 @@ import (
 	"context"
 
 	"github.com/cosmos/cosmos-sdk/codec"
-	prototypes "github.com/osmosis-labs/osmosis/v31/ingest/types/proto/types"
+	prototypes "github.com/osmosis-labs/osmosis/v32/ingest/types/proto/types"
 	"github.com/osmosis-labs/sqs/log"
 
 	sdk "github.com/cosmos/cosmos-sdk/types"
 	"github.com/osmosis-labs/osmosis/osmomath"
-	"github.com/osmosis-labs/osmosis/v31/ingest/types/cosmwasmpool"
+	"github.com/osmosis-labs/osmosis/v32/ingest/types/cosmwasmpool"
 	"github.com/osmosis-labs/sqs/domain"
 	"github.com/osmosis-labs/sqs/domain/mvc"
 	ingesttypes "github.com/osmosis-labs/sqs/ingest/types"

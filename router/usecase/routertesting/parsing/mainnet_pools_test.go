@@ -14,8 +14,8 @@ import (
 	"github.com/osmosis-labs/sqs/router/usecase/routertesting/parsing"
 
 	"github.com/osmosis-labs/osmosis/osmomath"
-	concentratedmodel "github.com/osmosis-labs/osmosis/v31/x/concentrated-liquidity/model"
-	poolmanagertypes "github.com/osmosis-labs/osmosis/v31/x/poolmanager/types"
+	concentratedmodel "github.com/osmosis-labs/osmosis/v32/x/concentrated-liquidity/model"
+	poolmanagertypes "github.com/osmosis-labs/osmosis/v32/x/poolmanager/types"
 )
 
 var (

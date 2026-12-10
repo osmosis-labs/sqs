@@ -9,7 +9,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	sqspassthroughdomain "github.com/osmosis-labs/osmosis/v31/ingest/types/passthroughdomain"
+	sqspassthroughdomain "github.com/osmosis-labs/osmosis/v32/ingest/types/passthroughdomain"
 	"github.com/osmosis-labs/sqs/sqsutil/sqshttp"
 )
 

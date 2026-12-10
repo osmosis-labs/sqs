@@ -16,9 +16,9 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/osmosis-labs/osmosis/osmomath"
-	"github.com/osmosis-labs/osmosis/v31/ingest/types/passthroughdomain"
-	"github.com/osmosis-labs/osmosis/v31/x/gamm/pool-models/balancer"
-	poolmanagertypes "github.com/osmosis-labs/osmosis/v31/x/poolmanager/types"
+	"github.com/osmosis-labs/osmosis/v32/ingest/types/passthroughdomain"
+	"github.com/osmosis-labs/osmosis/v32/x/gamm/pool-models/balancer"
+	poolmanagertypes "github.com/osmosis-labs/osmosis/v32/x/poolmanager/types"
 	deliveryhttp "github.com/osmosis-labs/sqs/delivery/http"
 )
 

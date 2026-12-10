@@ -6,7 +6,7 @@ import (
 	sqstx "github.com/osmosis-labs/sqs/domain/cosmos/tx"
 
 	"github.com/osmosis-labs/osmosis/osmomath"
-	"github.com/osmosis-labs/osmosis/v31/app"
+	"github.com/osmosis-labs/osmosis/v32/app"
 
 	sdk "github.com/cosmos/cosmos-sdk/types"
 	wasmtypes "github.com/CosmWasm/wasmd/x/wasm/types"
