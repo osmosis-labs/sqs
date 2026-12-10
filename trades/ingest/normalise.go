@@ -19,7 +19,7 @@ import (
 
 // Attributes of the token_swapped event, emitted by
 // x/poolmanager/events.EmitSwapEvent for every swap in GAMM, concentrated
-// liquidity and cosmwasm pools (osmosis v31.0.3).
+// liquidity and cosmwasm pools (osmosis v32.0.3).
 const (
 	eventTypeTokenSwapped = "token_swapped"
 	attributeSender       = "sender"
