@@ -12,8 +12,8 @@ import (
 
 	"cosmossdk.io/math"
 	"github.com/osmosis-labs/osmosis/osmomath"
-	"github.com/osmosis-labs/osmosis/v31/app/params"
-	poolmanagertypes "github.com/osmosis-labs/osmosis/v31/x/poolmanager/types"
+	"github.com/osmosis-labs/osmosis/v32/app/params"
+	poolmanagertypes "github.com/osmosis-labs/osmosis/v32/x/poolmanager/types"
 )
 
 // quoteSimulationTimeout bounds the chain gRPC calls (GetAccount + Simulate) made for a

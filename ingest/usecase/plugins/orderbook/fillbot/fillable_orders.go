@@ -7,11 +7,11 @@ import (
 	"github.com/osmosis-labs/sqs/domain"
 	"go.uber.org/zap"
 
-	clmath "github.com/osmosis-labs/osmosis/v31/x/concentrated-liquidity/math"
+	clmath "github.com/osmosis-labs/osmosis/v32/x/concentrated-liquidity/math"
 	orderbookdomain "github.com/osmosis-labs/sqs/domain/orderbook"
 	orderbookplugindomain "github.com/osmosis-labs/sqs/domain/orderbook/plugin"
 
-	"github.com/osmosis-labs/osmosis/v31/ingest/types/cosmwasmpool"
+	"github.com/osmosis-labs/osmosis/v32/ingest/types/cosmwasmpool"
 )
 
 var one = osmomath.MustNewDecFromStr("1")

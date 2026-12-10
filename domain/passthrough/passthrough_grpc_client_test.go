@@ -7,7 +7,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 
-	concentratedLiquidity "github.com/osmosis-labs/osmosis/v31/x/concentrated-liquidity/client/queryproto"
+	concentratedLiquidity "github.com/osmosis-labs/osmosis/v32/x/concentrated-liquidity/client/queryproto"
 )
 
 // nilUserPositionsClient answers UserPositions with neither a response nor an error, which a

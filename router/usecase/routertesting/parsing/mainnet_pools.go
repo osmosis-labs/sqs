@@ -12,11 +12,11 @@ import (
 	sqsosmomath "github.com/osmosis-labs/sqs/domain/osmomath"
 	ingesttypes "github.com/osmosis-labs/sqs/ingest/types"
 
-	concentratedmodel "github.com/osmosis-labs/osmosis/v31/x/concentrated-liquidity/model"
-	cosmwasmpoolmodel "github.com/osmosis-labs/osmosis/v31/x/cosmwasmpool/model"
-	"github.com/osmosis-labs/osmosis/v31/x/gamm/pool-models/balancer"
-	"github.com/osmosis-labs/osmosis/v31/x/gamm/pool-models/stableswap"
-	poolmanagertypes "github.com/osmosis-labs/osmosis/v31/x/poolmanager/types"
+	concentratedmodel "github.com/osmosis-labs/osmosis/v32/x/concentrated-liquidity/model"
+	cosmwasmpoolmodel "github.com/osmosis-labs/osmosis/v32/x/cosmwasmpool/model"
+	"github.com/osmosis-labs/osmosis/v32/x/gamm/pool-models/balancer"
+	"github.com/osmosis-labs/osmosis/v32/x/gamm/pool-models/stableswap"
+	poolmanagertypes "github.com/osmosis-labs/osmosis/v32/x/poolmanager/types"
 )
 
 // stateFileOptions sorts map entries so that state files written from the same state are

@@ -10,7 +10,7 @@ import (
 
 	"cosmossdk.io/math"
 
-	prototypes "github.com/osmosis-labs/osmosis/v31/ingest/types/proto/types"
+	prototypes "github.com/osmosis-labs/osmosis/v32/ingest/types/proto/types"
 	ingesttypes "github.com/osmosis-labs/sqs/ingest/types"
 )
 

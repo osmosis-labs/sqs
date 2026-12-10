@@ -5,10 +5,10 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/osmosis-labs/osmosis/v31/app"
-	osmojson "github.com/osmosis-labs/osmosis/v31/ingest/types/json"
-	prototypes "github.com/osmosis-labs/osmosis/v31/ingest/types/proto/types"
-	poolmanagertypes "github.com/osmosis-labs/osmosis/v31/x/poolmanager/types"
+	"github.com/osmosis-labs/osmosis/v32/app"
+	osmojson "github.com/osmosis-labs/osmosis/v32/ingest/types/json"
+	prototypes "github.com/osmosis-labs/osmosis/v32/ingest/types/proto/types"
+	poolmanagertypes "github.com/osmosis-labs/osmosis/v32/x/poolmanager/types"
 	ingesttypes "github.com/osmosis-labs/sqs/ingest/types"
 	"github.com/osmosis-labs/sqs/ingest/usecase"
 	"github.com/osmosis-labs/sqs/router/usecase/routertesting/parsing"

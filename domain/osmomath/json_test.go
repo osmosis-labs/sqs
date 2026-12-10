@@ -17,7 +17,7 @@ import (
 	sdkmath "cosmossdk.io/math"
 	cosmosmath "github.com/osmosis-labs/osmosis/osmomath"
 
-	osmojson "github.com/osmosis-labs/osmosis/v31/ingest/types/json"
+	osmojson "github.com/osmosis-labs/osmosis/v32/ingest/types/json"
 	sqsosmomath "github.com/osmosis-labs/sqs/domain/osmomath"
 )
 

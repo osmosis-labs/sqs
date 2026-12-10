@@ -17,9 +17,11 @@ type WasmClient struct {
 	SmartContractStateFunc func(ctx context.Context, in *wasmtypes.QuerySmartContractStateRequest, opts ...grpc.CallOption) (*wasmtypes.QuerySmartContractStateResponse, error)
 	CodeFunc               func(ctx context.Context, in *wasmtypes.QueryCodeRequest, opts ...grpc.CallOption) (*wasmtypes.QueryCodeResponse, error)
 	CodesFunc              func(ctx context.Context, in *wasmtypes.QueryCodesRequest, opts ...grpc.CallOption) (*wasmtypes.QueryCodesResponse, error)
+	CodeInfoFunc           func(ctx context.Context, in *wasmtypes.QueryCodeInfoRequest, opts ...grpc.CallOption) (*wasmtypes.QueryCodeInfoResponse, error)
 	PinnedCodesFunc        func(ctx context.Context, in *wasmtypes.QueryPinnedCodesRequest, opts ...grpc.CallOption) (*wasmtypes.QueryPinnedCodesResponse, error)
 	ParamsFunc             func(ctx context.Context, in *wasmtypes.QueryParamsRequest, opts ...grpc.CallOption) (*wasmtypes.QueryParamsResponse, error)
 	ContractsByCreatorFunc func(ctx context.Context, in *wasmtypes.QueryContractsByCreatorRequest, opts ...grpc.CallOption) (*wasmtypes.QueryContractsByCreatorResponse, error)
+	WasmLimitsConfigFunc   func(ctx context.Context, in *wasmtypes.QueryWasmLimitsConfigRequest, opts ...grpc.CallOption) (*wasmtypes.QueryWasmLimitsConfigResponse, error)
 	BuildAddressFunc       func(ctx context.Context, in *wasmtypes.QueryBuildAddressRequest, opts ...grpc.CallOption) (*wasmtypes.QueryBuildAddressResponse, error)
 }
 
@@ -113,4 +115,18 @@ func (m *WasmClient) BuildAddress(ctx context.Context, in *wasmtypes.QueryBuildA
 		return m.BuildAddressFunc(ctx, in, opts...)
 	}
 	panic("MockQueryClient.BuildAddress unimplemented")
+}
+
+func (m *WasmClient) CodeInfo(ctx context.Context, in *wasmtypes.QueryCodeInfoRequest, opts ...grpc.CallOption) (*wasmtypes.QueryCodeInfoResponse, error) {
+	if m.CodeInfoFunc != nil {
+		return m.CodeInfoFunc(ctx, in, opts...)
+	}
+	panic("MockQueryClient.CodeInfo unimplemented")
+}
+
+func (m *WasmClient) WasmLimitsConfig(ctx context.Context, in *wasmtypes.QueryWasmLimitsConfigRequest, opts ...grpc.CallOption) (*wasmtypes.QueryWasmLimitsConfigResponse, error) {
+	if m.WasmLimitsConfigFunc != nil {
+		return m.WasmLimitsConfigFunc(ctx, in, opts...)
+	}
+	panic("MockQueryClient.WasmLimitsConfig unimplemented")
 }

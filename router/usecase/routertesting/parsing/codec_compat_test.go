@@ -13,17 +13,17 @@ import (
 
 	"github.com/osmosis-labs/osmosis/osmomath"
 
-	osmojson "github.com/osmosis-labs/osmosis/v31/ingest/types/json"
+	osmojson "github.com/osmosis-labs/osmosis/v32/ingest/types/json"
 	"github.com/osmosis-labs/sqs/domain"
 	sqsosmomath "github.com/osmosis-labs/sqs/domain/osmomath"
 	ingesttypes "github.com/osmosis-labs/sqs/ingest/types"
 	"github.com/osmosis-labs/sqs/router/usecase/routertesting/parsing"
 
-	concentratedmodel "github.com/osmosis-labs/osmosis/v31/x/concentrated-liquidity/model"
-	cosmwasmpoolmodel "github.com/osmosis-labs/osmosis/v31/x/cosmwasmpool/model"
-	"github.com/osmosis-labs/osmosis/v31/x/gamm/pool-models/balancer"
-	"github.com/osmosis-labs/osmosis/v31/x/gamm/pool-models/stableswap"
-	poolmanagertypes "github.com/osmosis-labs/osmosis/v31/x/poolmanager/types"
+	concentratedmodel "github.com/osmosis-labs/osmosis/v32/x/concentrated-liquidity/model"
+	cosmwasmpoolmodel "github.com/osmosis-labs/osmosis/v32/x/cosmwasmpool/model"
+	"github.com/osmosis-labs/osmosis/v32/x/gamm/pool-models/balancer"
+	"github.com/osmosis-labs/osmosis/v32/x/gamm/pool-models/stableswap"
+	poolmanagertypes "github.com/osmosis-labs/osmosis/v32/x/poolmanager/types"
 )
 
 // wrapperSerializedPool mirrors parsing.SerializedPool for the Osmosis jsoniter wrapper, which
