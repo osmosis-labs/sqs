@@ -477,3 +477,46 @@ func (s *RouterTestSuite) TestCandidateRouteSearcherInGivenOut_FirstPoolCapacity
 	s.Require().Empty(find(alloy("other"), 3))
 	s.Require().Equal([][]uint64{{3}}, find(alloy(out), 3))
 }
+
+// TestCandidateRouteSearcher_ExcludedOutDenoms checks that no route pays out an excluded denom, as the
+// token out or at an intermediate hop, in either swap direction, while the denom can still be swapped in.
+func (s *RouterTestSuite) TestCandidateRouteSearcher_ExcludedOutDenoms() {
+	const retired, mid, other = "uretired", "umid", "uother"
+	pool := func(id uint64, a, b string) domain.CandidatePoolWrapper {
+		return domain.CandidatePoolWrapper{
+			ID: id, PoolDenoms: []string{a, b}, Balances: sdk.NewCoins(sdk.NewInt64Coin(a, 1_000_000), sdk.NewInt64Coin(b, 1_000_000)),
+			PoolLiquidityCap: sqsatomic.NewUint64(1_000_000),
+		}
+	}
+	// other <-> retired <-> mid, and a direct other <-> mid pool.
+	p1, p2, p3 := pool(1, other, retired), pool(2, retired, mid), pool(3, other, mid)
+	holder := routerrepo.New(noOpLogger)
+	holder.SetCandidateRouteSearchData(map[string]*domain.CandidateRouteDenomData{
+		other: {SortedPools: []domain.CandidatePoolWrapper{p1, p3}}, retired: {SortedPools: []domain.CandidatePoolWrapper{p1, p2}}, mid: {SortedPools: []domain.CandidatePoolWrapper{p2, p3}},
+	})
+	finder := usecase.NewCandidateRouteFinder(holder, nil, noOpLogger).WithExcludedOutDenoms([]string{retired})
+	options := domain.CandidateRouteSearchOptions{MaxRoutes: 5, MaxPoolsPerRoute: 3}
+	poolIDs := func(routes ingesttypes.CandidateRoutes, err error) [][]uint64 {
+		s.Require().NoError(err)
+		ids := [][]uint64{}
+		for _, r := range routes.Routes {
+			route := []uint64{}
+			for _, p := range r.Pools {
+				route = append(route, p.ID)
+			}
+			ids = append(ids, route)
+		}
+		return ids
+	}
+	coin := func(denom string) sdk.Coin { return sdk.NewInt64Coin(denom, 100) }
+
+	// The retired denom is never the token out.
+	s.Require().Empty(poolIDs(finder.FindCandidateRoutesOutGivenIn(context.Background(), coin(other), retired, options)))
+	s.Require().Empty(poolIDs(finder.FindCandidateRoutesInGivenOut(context.Background(), coin(retired), other, options)))
+	// Routing other to mid skips the path through the retired denom.
+	s.Require().Equal([][]uint64{{3}}, poolIDs(finder.FindCandidateRoutesOutGivenIn(context.Background(), coin(other), mid, options)))
+	s.Require().Equal([][]uint64{{3}}, poolIDs(finder.FindCandidateRoutesInGivenOut(context.Background(), coin(mid), other, options)))
+	// The retired denom can still be swapped in.
+	s.Require().Equal([][]uint64{{1}, {2, 3}}, poolIDs(finder.FindCandidateRoutesOutGivenIn(context.Background(), coin(retired), other, options)))
+	s.Require().Equal([][]uint64{{1}, {3, 2}}, poolIDs(finder.FindCandidateRoutesInGivenOut(context.Background(), coin(other), retired, options)))
+}

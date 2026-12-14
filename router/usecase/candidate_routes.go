@@ -105,7 +105,9 @@ type candidateRouteFinder struct {
 	excludedPools domain.CandidateRoutePoolIDFilterOptionCb
 	// transmuterStatuses lets the search skip transmuters that are paused. May be nil.
 	transmuterStatuses *domain.TransmuterStatuses
-	logger             log.Logger
+	// excludedOutDenoms are denoms that no hop of a returned route pays out. May be nil.
+	excludedOutDenoms map[string]struct{}
+	logger            log.Logger
 }
 
 var _ domain.CandidateRouteSearcher = candidateRouteFinder{}
@@ -129,8 +131,32 @@ func (c candidateRouteFinder) WithTransmuterStatuses(statuses *domain.Transmuter
 	return c
 }
 
+// WithExcludedOutDenoms returns the finder set to return no route in which any hop pays out one of denoms.
+func (c candidateRouteFinder) WithExcludedOutDenoms(denoms []string) candidateRouteFinder {
+	c.excludedOutDenoms = make(map[string]struct{}, len(denoms))
+	for _, denom := range denoms {
+		c.excludedOutDenoms[denom] = struct{}{}
+	}
+	return c
+}
+
+// isExcludedOut reports whether no hop may pay out denom.
+func (c candidateRouteFinder) isExcludedOut(denom string) bool {
+	_, ok := c.excludedOutDenoms[denom]
+	return ok
+}
+
 // FindCandidateRoutesOutGivenIn implements domain.CandidateRouteSearcher.
 func (c candidateRouteFinder) FindCandidateRoutesOutGivenIn(ctx context.Context, tokenIn sdk.Coin, tokenOutDenom string, options domain.CandidateRouteSearchOptions) (ingesttypes.CandidateRoutes, error) {
+	// The exact-out search runs from the token out, so the search's token in is what the route pays out.
+	paidOut := tokenOutDenom
+	if options.ExactOut {
+		paidOut = tokenIn.Denom
+	}
+	if c.isExcludedOut(paidOut) {
+		return ingesttypes.CandidateRoutes{}, nil
+	}
+
 	routes, queuedPaths, capped, err := c.findCandidateRoutesOutGivenIn(ctx, tokenIn, tokenOutDenom, options, maxCandidateRouteSearchPaths)
 	if err != nil {
 		return ingesttypes.CandidateRoutes{}, err
@@ -321,6 +347,15 @@ func (c candidateRouteFinder) findCandidateRoutesOutGivenIn(ctx context.Context,
 					continue
 				}
 				if hasTokenOut && denom != tokenOutDenom {
+					continue
+				}
+				// A hop pays out the denom it moves to, or in the exact-out search, which runs
+				// backwards, the denom it moves from.
+				hopOut := denom
+				if options.ExactOut {
+					hopOut = currenTokenInDenom
+				}
+				if c.isExcludedOut(hopOut) {
 					continue
 				}
 

@@ -696,6 +696,10 @@ func (r *routerUseCaseImpl) GetCustomDirectQuoteOutGivenIn(ctx context.Context, 
 		return nil, fmt.Errorf("%w: pool %d is excluded from routing", routertypes.ErrValidationFailed, poolID)
 	}
 
+	if err := r.checkOutDenomAllowed(tokenOutDenom); err != nil {
+		return nil, err
+	}
+
 	pool, err := r.poolsUsecase.GetPool(poolID)
 	if err != nil {
 		return nil, err
@@ -735,6 +739,10 @@ func (r *routerUseCaseImpl) GetCustomDirectQuoteInGivenOut(ctx context.Context, 
 		return nil, fmt.Errorf("%w: pool %d is excluded from routing", routertypes.ErrValidationFailed, poolID)
 	}
 
+	if err := r.checkOutDenomAllowed(tokenOut.Denom); err != nil {
+		return nil, err
+	}
+
 	pool, err := r.poolsUsecase.GetPool(poolID)
 	if err != nil {
 		return nil, err
@@ -765,6 +773,15 @@ func (r *routerUseCaseImpl) GetCustomDirectQuoteInGivenOut(ctx context.Context, 
 	}
 
 	return bestSingleRouteQuote, nil
+}
+
+// checkOutDenomAllowed returns a validation error if quotes may not pay out denom. A pinned pool
+// bypasses the candidate route search, which applies the same rule to searched routes.
+func (r *routerUseCaseImpl) checkOutDenomAllowed(denom string) error {
+	if osmoutils.Contains(r.defaultConfig.ExcludedOutDenoms, denom) {
+		return fmt.Errorf("%w: %s is excluded as a quote output", routertypes.ErrValidationFailed, denom)
+	}
+	return nil
 }
 
 // GetCustomDirectQuoteMultiPoolOutGivenIn implements mvc.RouterUsecase.
@@ -855,6 +872,9 @@ func (r *routerUseCaseImpl) GetCustomDirectQuoteMultiPoolInGivenOut(ctx context.
 	for i, poolID := range poolIDs {
 		if osmoutils.Contains(r.defaultConfig.ExcludedPoolIDs, poolID) {
 			return nil, fmt.Errorf("%w: pool %d is excluded from routing", routertypes.ErrValidationFailed, poolID)
+		}
+		if err := r.checkOutDenomAllowed(hopOutDenom); err != nil {
+			return nil, err
 		}
 
 		pool, err := r.poolsUsecase.GetPool(poolID)
