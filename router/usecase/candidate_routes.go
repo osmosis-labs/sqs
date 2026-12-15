@@ -194,11 +194,13 @@ func poolBalance(balances sdk.Coins, denom string) osmomath.Int {
 	return osmomath.ZeroInt()
 }
 
-// targetHops is built only for searches that reach the last two hops.
+// targetHops stores reverse reachability for one search.
 // predecessors counts queued prefixes by the denom entering the final pool.
 type targetHops struct {
 	predecessors map[string]int
-	finishing    [2]map[string]poolIndices
+	finishing    [3]map[string]poolIndices
+	hops2, hops3 map[string]int
+	graph        *domain.CandidateRouteGraph
 	indices      []int
 }
 
@@ -210,15 +212,23 @@ type poolIndices struct {
 }
 
 var targetHopsPool = sync.Pool{New: func() any {
-	return &targetHops{predecessors: make(map[string]int), finishing: [2]map[string]poolIndices{{}, {}}}
+	return &targetHops{
+		predecessors: make(map[string]int),
+		finishing:    [3]map[string]poolIndices{{}, {}, {}},
+		hops2:        make(map[string]int),
+		hops3:        make(map[string]int),
+	}
 }}
 
 func (h *targetHops) release() {
 	// Do not retain unusually large graphs or references to published data.
-	if len(h.predecessors) > 1024 || len(h.finishing[0])+len(h.finishing[1]) > 1024 || cap(h.indices) > maxPooledSearchNodesCap {
+	if len(h.predecessors) > 1024 || len(h.finishing[0])+len(h.finishing[1])+len(h.finishing[2]) > 1024 || cap(h.indices) > maxPooledSearchNodesCap {
 		return
 	}
 	clear(h.predecessors)
+	clear(h.hops2)
+	clear(h.hops3)
+	h.graph = nil
 	for _, cache := range h.finishing {
 		clear(cache)
 	}
@@ -239,24 +249,67 @@ func (c candidateRouteFinder) targetHops(pools []domain.CandidatePoolWrapper, op
 	return h
 }
 
+// Stop before expanding a hub. A partial frontier is never used to
+// reject an edge. Include shorter paths as well as the new predecessors.
+func (h *targetHops) extend(from, to map[string]int, c candidateRouteFinder, opts domain.CandidateRouteSearchOptions) bool {
+	const maxFrontier = 64
+	if len(from) > maxFrontier {
+		return false
+	}
+	for out := range from {
+		to[out] = 0
+		incoming := h.graph.Incoming[out]
+		if len(incoming) > maxFrontier {
+			return false
+		}
+		for in, indices := range incoming {
+			if _, ok := to[in]; ok {
+				continue
+			}
+			for _, idx := range indices {
+				if c.eligible(h.graph.Denoms[in].SortedPools[idx], opts) {
+					to[in] = 0
+					break
+				}
+			}
+			if len(to) > maxFrontier {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // A popular intermediate denom may be reached by thousands of paths.
 // Keep the forward pool order and apply visited checks separately per path.
-func (h *targetHops) finishingPools(denom, target string, remaining int, data *domain.CandidateRouteDenomData) []int {
+func (h *targetHops) finishingPools(denom, target string, remaining int, data *domain.CandidateRouteDenomData, reachable map[string]int) []int {
 	cache := h.finishing[remaining-1]
 	if entry := cache[denom]; entry.data == data {
 		return entry.indices
 	}
 	start := len(h.indices)
-	for i, pool := range data.SortedPools {
-		if slices.Contains(pool.PoolDenoms, target) {
-			h.indices = append(h.indices, i)
-			continue
+	if h.graph != nil && h.graph.Denoms[denom] == data && (remaining == 1 || len(reachable) <= 16) {
+		if remaining == 1 {
+			return h.graph.Incoming[target][denom]
 		}
-		if remaining == 2 {
-			for _, out := range pool.PoolDenoms {
-				if _, ok := h.predecessors[out]; ok && out != denom {
-					h.indices = append(h.indices, i)
-					break
+		for out := range reachable {
+			h.indices = append(h.indices, h.graph.Incoming[out][denom]...)
+		}
+		// Multi-asset pools can appear under several output denoms.
+		slices.Sort(h.indices[start:])
+		h.indices = h.indices[:start+len(slices.Compact(h.indices[start:]))]
+	} else {
+		for i, pool := range data.SortedPools {
+			if slices.Contains(pool.PoolDenoms, target) {
+				h.indices = append(h.indices, i)
+				continue
+			}
+			if remaining >= 2 {
+				for _, out := range pool.PoolDenoms {
+					if _, ok := reachable[out]; ok && out != denom {
+						h.indices = append(h.indices, i)
+						break
+					}
 				}
 			}
 		}
@@ -305,8 +358,63 @@ func (c candidateRouteFinder) findCandidateRoutesOutGivenIn(ctx context.Context,
 	if len(targetPools) == 0 || len(routes) >= options.MaxRoutes || options.MaxPoolsPerRoute < 1 {
 		return routes, 0, false, nil
 	}
-	var hops *targetHops
+	// Only consult the reverse index for broad searches with a small
+	// target. Hub pairs usually fill MaxRoutes within two levels.
+	var graph *domain.CandidateRouteGraph
+	if options.MaxPoolsPerRoute >= 3 && len(targetPools) <= 64 && len(denomData.SortedPools) >= 32 {
+		if provider, ok := c.candidateRouteDataHolder.(candidateGraphProvider); ok {
+			g := provider.GetCandidateRouteGraph()
+			if g.Denoms[tokenIn.Denom] == denomData && g.Denoms[tokenOutDenom] == target && len(g.Incoming[tokenOutDenom]) > 0 {
+				graph = g
+			}
+		}
+	}
+	if graph != nil && options.MaxPoolsPerRoute == 4 && len(graph.Incoming[tokenOutDenom]) <= 32 {
+		// Most searches fill MaxRoutes by depth three. Try that BFS prefix
+		// without queuing speculative fourth-hop paths. Direct completions
+		// depend only on the forward lists, even for asymmetric pools.
+		short := options
+		short.MaxPoolsPerRoute = 3
+		result, n, hit, err := c.walkCandidates(ctx, tokenIn, tokenOutDenom, short, maxQueuedPaths, denomData, nil, graph, routes)
+		if err != nil || len(result) >= options.MaxRoutes {
+			return result, n, hit, err
+		}
+		clear(result[len(routes):])
+	}
+	return c.walkCandidates(ctx, tokenIn, tokenOutDenom, options, maxQueuedPaths, denomData, targetPools, graph, routes)
+}
 
+type candidateGraphProvider interface {
+	GetCandidateRouteGraph() *domain.CandidateRouteGraph
+}
+
+func (c candidateRouteFinder) walkCandidates(ctx context.Context, tokenIn sdk.Coin, tokenOutDenom string, options domain.CandidateRouteSearchOptions, maxQueuedPaths int, denomData *domain.CandidateRouteDenomData, targetPools []domain.CandidatePoolWrapper, graph *domain.CandidateRouteGraph, routes []candidateRouteWrapper) (_ []candidateRouteWrapper, queuedPaths int, capped bool, _ error) {
+	var hops *targetHops
+	var hops2, hops3 map[string]int
+	if graph != nil {
+		hops = targetHopsPool.Get().(*targetHops)
+		defer hops.release()
+		hops.graph = graph
+		// Build predecessors from the directed reverse index so pools present on
+		// a predecessor's list but omitted from the target's own list are never pruned.
+		hops.predecessors[tokenOutDenom] = 0
+		for in, indices := range graph.Incoming[tokenOutDenom] {
+			for _, idx := range indices {
+				if c.eligible(graph.Denoms[in].SortedPools[idx], options) {
+					hops.predecessors[in] = 0
+					break
+				}
+			}
+		}
+		if targetPools != nil && hops.extend(hops.predecessors, hops.hops2, c, options) {
+			hops2 = hops.hops2
+			if options.MaxPoolsPerRoute >= 4 && hops.extend(hops2, hops.hops3, c, options) {
+				hops3 = hops.hops3
+			}
+		}
+	}
+
+	canonical, hasCanonical := denomData.CanonicalOrderbooks[tokenOutDenom]
 	visited := visitedPools.Get().(*visitedPoolSet)
 	defer visited.release()
 	if hasCanonical {
@@ -349,9 +457,17 @@ func (c candidateRouteFinder) findCandidateRoutesOutGivenIn(ctx context.Context,
 			currentRouteLen = nodes[currentNode].length
 			lastPoolID = lastPool.ID
 			currentTokenInDenom = lastPool.TokenOutDenom
-			denomData, err = c.candidateRouteDataHolder.GetDenomData(currentTokenInDenom)
-			if err != nil {
-				return nil, 0, false, err
+			if graph != nil {
+				denomData = graph.Denoms[currentTokenInDenom]
+				if denomData == nil {
+					denomData = &domain.CandidateRouteDenomData{}
+				}
+			} else {
+				var err error
+				denomData, err = c.candidateRouteDataHolder.GetDenomData(currentTokenInDenom)
+				if err != nil {
+					return nil, 0, false, err
+				}
 			}
 		}
 
@@ -364,13 +480,22 @@ func (c candidateRouteFinder) findCandidateRoutesOutGivenIn(ctx context.Context,
 			hops = c.targetHops(targetPools, options)
 			defer hops.release()
 		}
+		var reachable map[string]int
+		switch remaining {
+		case 2:
+			reachable = hops.predecessors
+		case 3:
+			reachable = hops2
+		case 4:
+			reachable = hops3
+		}
 		pools := denomData.SortedPools
 		var indices []int
 		count := len(pools)
 		// Small lists are cheaper to walk directly. Avoid building an index for
 		// the first hop, whose input denom is expanded only once.
-		if currentNode >= 0 && remaining <= 2 && count >= 32 {
-			indices = hops.finishingPools(currentTokenInDenom, tokenOutDenom, remaining, denomData)
+		if currentNode >= 0 && (remaining <= 2 || remaining == 3 && reachable != nil) && count >= 32 {
+			indices = hops.finishingPools(currentTokenInDenom, tokenOutDenom, remaining, denomData, reachable)
 			count = len(indices)
 		}
 		for i := 0; i < count && len(routes) < options.MaxRoutes; i++ {
@@ -388,27 +513,28 @@ func (c candidateRouteFinder) findCandidateRoutesOutGivenIn(ctx context.Context,
 			}
 
 			poolDenoms := pool.PoolDenoms
-			hasTokenIn := false
-			hasTokenOut := false
-			shouldSkipPool := false
-			for _, denom := range poolDenoms {
-				if denom == currentTokenInDenom {
-					hasTokenIn = true
-				}
-				if denom == tokenOutDenom {
-					hasTokenOut = true
-				}
-
-				// Avoid going through pools that has the initial token in denom twice.
-				if currentRouteLen > 0 && denom == tokenIn.Denom {
-					shouldSkipPool = true
-					break
-				}
-			}
-
-			if shouldSkipPool || !hasTokenIn || (lastPoolID != 0 && lastPoolID == pool.ID) {
+			if lastPoolID != 0 && lastPoolID == pool.ID {
 				continue
 			}
+			// The common two-asset case has only one possible exit. Keep
+			// the original denoms on the node for subsequent validation.
+			exits := poolDenoms
+			if len(poolDenoms) == 2 {
+				switch currentTokenInDenom {
+				case poolDenoms[0]:
+					exits = poolDenoms[1:]
+				case poolDenoms[1]:
+					exits = poolDenoms[:1]
+				default:
+					continue
+				}
+			} else if !slices.Contains(poolDenoms, currentTokenInDenom) {
+				continue
+			}
+			if currentRouteLen > 0 && slices.Contains(exits, tokenIn.Denom) {
+				continue
+			}
+			hasTokenOut := currentTokenInDenom == tokenOutDenom || slices.Contains(exits, tokenOutDenom)
 
 			if currentRouteLen == 0 {
 				// Exact-out searches from the token out, which a transmuter pays out of its balance unless it is the
@@ -433,7 +559,7 @@ func (c candidateRouteFinder) findCandidateRoutesOutGivenIn(ctx context.Context,
 				continue
 			}
 			lastHop := remaining == 2
-			for _, denom := range poolDenoms {
+			for _, denom := range exits {
 				if denom == currentTokenInDenom {
 					continue
 				}
@@ -446,6 +572,10 @@ func (c candidateRouteFinder) findCandidateRoutesOutGivenIn(ctx context.Context,
 						continue
 					}
 					hops.predecessors[denom] = queued + 1
+				} else if reachable != nil {
+					if _, ok := reachable[denom]; !ok {
+						continue
+					}
 				}
 				if len(nodes) >= maxQueuedPaths {
 					capped = true
