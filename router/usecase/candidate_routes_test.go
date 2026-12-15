@@ -379,8 +379,7 @@ func (s *RouterTestSuite) TestCandidateRouteSearcher_InactiveTransmuter() {
 	s.Require().False(foundExpectedPoolID(pausedPoolID, candidateRoutes.Routes))
 }
 
-// Validates that a search for a token that no pool holds, which would otherwise queue every path up to max
-// pools per route, stops queuing at the bound, and that searches for routable tokens are unchanged by the default bound.
+// Check early exits, a binding queue limit, and parity with an unbounded search.
 func (s *RouterTestSuite) TestCandidateRouteSearcher_QueuedPathBound() {
 	mainnetState := s.SetupMainnetState()
 	mainnetUsecase := s.SetupRouterAndPoolsUsecase(mainnetState)
@@ -393,9 +392,21 @@ func (s *RouterTestSuite) TestCandidateRouteSearcher_QueuedPathBound() {
 	}
 	tenUSDC := sdk.NewCoin(USDC, osmomath.NewInt(10_000_000))
 
-	// An unroutable token reaches the bound and finds no routes.
+	// No final pool exists for this token.
 	const bound = 1_000
 	routes, queuedPaths, capped, err := usecase.FindCandidateRoutesOutGivenInWithBound(context.Background(), mainnetUsecase.CandidateRouteSearcher, tenUSDC, "unroutable", candidateRouteOptions, bound)
+	s.Require().NoError(err)
+	s.Require().Empty(routes)
+	s.Require().Zero(queuedPaths)
+	s.Require().False(capped)
+
+	// This target has an eligible pool, but its component is disconnected from USDC.
+	isolated := domain.CandidatePoolWrapper{ID: 100_000, PoolDenoms: []string{"uisolated", "uother"}, PoolLiquidityCap: sqsatomic.NewUint64(1)}
+	mainnetState.CandidateRouteSearchData["uisolated"] = &domain.CandidateRouteDenomData{SortedPools: []domain.CandidatePoolWrapper{isolated}}
+	holder := routerrepo.New(noOpLogger)
+	holder.SetCandidateRouteSearchData(mainnetState.CandidateRouteSearchData)
+	finder := usecase.NewCandidateRouteFinder(holder, nil, noOpLogger)
+	routes, queuedPaths, capped, err = usecase.FindCandidateRoutesOutGivenInWithBound(context.Background(), finder, tenUSDC, "uisolated", candidateRouteOptions, bound)
 	s.Require().NoError(err)
 	s.Require().Empty(routes)
 	s.Require().Equal(bound, queuedPaths)
@@ -476,4 +487,36 @@ func (s *RouterTestSuite) TestCandidateRouteSearcherInGivenOut_FirstPoolCapacity
 	}
 	s.Require().Empty(find(alloy("other"), 3))
 	s.Require().Equal([][]uint64{{3}}, find(alloy(out), 3))
+}
+
+// Only umid can reach the target in one more hop. The dead end comes first
+// so enqueuing it would exhaust the budget and hide the valid route.
+func (s *RouterTestSuite) TestCandidateRouteSearcher_LastHopPruning() {
+	const in, mid, out = "uin", "umid", "uout"
+	first := domain.CandidatePoolWrapper{
+		ID: 100_000, PoolDenoms: []string{in, "udead", mid}, PoolLiquidityCap: sqsatomic.NewUint64(10),
+		Balances: sdk.Coins{sdk.NewInt64Coin(mid, 100), sdk.NewInt64Coin(in, 100)},
+	}
+	last := domain.CandidatePoolWrapper{ID: ^uint64(0), PoolDenoms: []string{mid, out}, PoolLiquidityCap: sqsatomic.NewUint64(5)}
+	holder := routerrepo.New(noOpLogger)
+	holder.SetCandidateRouteSearchData(map[string]*domain.CandidateRouteDenomData{
+		in:  {SortedPools: []domain.CandidatePoolWrapper{first}},
+		mid: {SortedPools: []domain.CandidatePoolWrapper{first, last}},
+		out: {SortedPools: []domain.CandidatePoolWrapper{last}},
+	})
+	finder := usecase.NewCandidateRouteFinder(holder, nil, noOpLogger)
+	opts := domain.CandidateRouteSearchOptions{MaxRoutes: 5, MaxPoolsPerRoute: 2}
+	token := sdk.NewInt64Coin(in, 100)
+	for _, tc := range []struct {
+		hops  int
+		floor uint64
+		want  int
+	}{{2, 5, 1}, {1, 5, 0}, {2, 6, 0}, {2, 5, 1}} {
+		opts.MaxPoolsPerRoute, opts.MinPoolLiquidityCap = tc.hops, tc.floor
+		routes, queued, capped, err := usecase.FindCandidateRoutesOutGivenInWithBound(s.T().Context(), finder, token, out, opts, 1)
+		s.Require().NoError(err)
+		s.Require().Len(routes, tc.want)
+		s.Require().Equal(tc.want, queued)
+		s.Require().False(capped)
+	}
 }

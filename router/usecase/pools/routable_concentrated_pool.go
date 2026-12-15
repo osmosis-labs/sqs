@@ -7,13 +7,11 @@ import (
 	"cosmossdk.io/math"
 	storetypes "cosmossdk.io/store/types"
 	sdk "github.com/cosmos/cosmos-sdk/types"
-	lru "github.com/hashicorp/golang-lru/v2"
 	ingesttypes "github.com/osmosis-labs/sqs/ingest/types"
 
 	"github.com/osmosis-labs/sqs/domain"
 
 	"github.com/osmosis-labs/osmosis/osmomath"
-	clmath "github.com/osmosis-labs/osmosis/v32/x/concentrated-liquidity/math"
 	concentratedmodel "github.com/osmosis-labs/osmosis/v32/x/concentrated-liquidity/model"
 	"github.com/osmosis-labs/osmosis/v32/x/concentrated-liquidity/swapstrategy"
 	"github.com/osmosis-labs/osmosis/v32/x/poolmanager"
@@ -30,26 +28,6 @@ type routableConcentratedPoolImpl struct {
 	TokenOutDenom string                  `json:"token_out_denom,omitempty"`
 	TakerFee      osmomath.Dec            `json:"taker_fee"`
 	LiquidityCap  osmomath.Int            `json:"liquidity_cap"`
-}
-
-// Size is roughly `keys * (2.5 * Key_size + 2*value_size)`. (Plus whatever excess overhead hashmaps internally have)
-// key is 8 bytes, value is ~152 bytes
-// so at 100k keys its max RAM of ~30MB
-var tickToSqrtPriceCache, _ = lru.New2Q[int64, osmomath.BigDec](1000000)
-
-func getTickToSqrtPrice(tick int64) (osmomath.BigDec, error) {
-	if sqrtPrice, ok := tickToSqrtPriceCache.Get(tick); ok {
-		return sqrtPrice, nil
-	}
-
-	sqrtPrice, err := clmath.TickToSqrtPrice(tick)
-	if err != nil {
-		// Errors are never cached: a cached entry is returned with a nil error.
-		return osmomath.BigDec{}, err
-	}
-
-	tickToSqrtPriceCache.Add(tick, sqrtPrice)
-	return sqrtPrice, nil
 }
 
 // GetPoolDenoms implements domain.RoutablePool.
@@ -182,7 +160,7 @@ func (r *routableConcentratedPoolImpl) CalculateTokenOutByTokenIn(ctx context.Co
 		}
 
 		// Get the sqrt price for the next initialized tick index.
-		sqrtPriceTarget, err := getTickToSqrtPrice(nextInitializedTickIndex)
+		sqrtPriceTarget, err := tickToSqrtPriceCache.get(nextInitializedTickIndex)
 		if err != nil {
 			return sdk.Coin{}, err
 		}
@@ -303,7 +281,7 @@ func (r *routableConcentratedPoolImpl) CalculateTokenInByTokenOut(ctx context.Co
 		}
 
 		// Get the sqrt price for the next initialized tick index.
-		sqrtPriceTarget, err := getTickToSqrtPrice(nextInitializedTickIndex)
+		sqrtPriceTarget, err := tickToSqrtPriceCache.get(nextInitializedTickIndex)
 		if err != nil {
 			return sdk.Coin{}, err
 		}
