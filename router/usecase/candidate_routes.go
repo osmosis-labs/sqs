@@ -211,14 +211,25 @@ type poolIndices struct {
 	indices []int
 }
 
-var targetHopsPool = sync.Pool{New: func() any {
+func newTargetHops() *targetHops {
 	return &targetHops{
 		predecessors: make(map[string]int),
 		finishing:    [3]map[string]poolIndices{{}, {}, {}},
 		hops2:        make(map[string]int),
 		hops3:        make(map[string]int),
 	}
+}
+
+var targetHopsPool = sync.Pool{New: func() any {
+	return newTargetHops()
 }}
+
+func getTargetHops() *targetHops {
+	if h, ok := targetHopsPool.Get().(*targetHops); ok {
+		return h
+	}
+	return newTargetHops()
+}
 
 func (h *targetHops) release() {
 	// Do not retain unusually large graphs or references to published data.
@@ -237,7 +248,7 @@ func (h *targetHops) release() {
 }
 
 func (c candidateRouteFinder) targetHops(pools []domain.CandidatePoolWrapper, options domain.CandidateRouteSearchOptions) *targetHops {
-	h := targetHopsPool.Get().(*targetHops)
+	h := getTargetHops()
 	for i := range pools {
 		if !c.eligible(pools[i], options) {
 			continue
@@ -392,7 +403,7 @@ func (c candidateRouteFinder) walkCandidates(ctx context.Context, tokenIn sdk.Co
 	var hops *targetHops
 	var hops2, hops3 map[string]int
 	if graph != nil {
-		hops = targetHopsPool.Get().(*targetHops)
+		hops = getTargetHops()
 		defer hops.release()
 		hops.graph = graph
 		// Build predecessors from the directed reverse index so pools present on
@@ -415,7 +426,10 @@ func (c candidateRouteFinder) walkCandidates(ctx context.Context, tokenIn sdk.Co
 	}
 
 	canonical, hasCanonical := denomData.CanonicalOrderbooks[tokenOutDenom]
-	visited := visitedPools.Get().(*visitedPoolSet)
+	visited, ok := visitedPools.Get().(*visitedPoolSet)
+	if !ok {
+		visited = &visitedPoolSet{}
+	}
 	defer visited.release()
 	if hasCanonical {
 		visited.mark(canonical.ID)
@@ -431,7 +445,11 @@ func (c candidateRouteFinder) walkCandidates(ctx context.Context, tokenIn sdk.Co
 	// nodes holds the queued paths in the order they were queued, which is the breadth-first
 	// order they are expanded in. Expansion starts at the empty path (-1), then visits nodes[0],
 	// nodes[1] and so on.
-	nodesPtr := searchNodesPool.Get().(*[]candidateRouteNode)
+	nodesPtr, ok := searchNodesPool.Get().(*[]candidateRouteNode)
+	if !ok {
+		s := make([]candidateRouteNode, 0, initialSearchNodesCap)
+		nodesPtr = &s
+	}
 	nodes := (*nodesPtr)[:0]
 	defer func() {
 		if cap(nodes) > maxPooledSearchNodesCap {

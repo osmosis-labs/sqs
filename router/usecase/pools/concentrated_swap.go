@@ -33,7 +33,7 @@ type concentratedSwapCache struct {
 
 func (r *routableConcentratedPoolImpl) swapCache() *concentratedSwapCache {
 	p, ticks := r.ChainPool, r.TickModel
-	build := func() any {
+	build := func() *concentratedSwapCache {
 		spread := p.SpreadFactor.Clone()
 		oneMinus := osmomath.OneDec().SubMut(spread)
 		cache := &concentratedSwapCache{
@@ -47,13 +47,13 @@ func (r *routableConcentratedPoolImpl) swapCache() *concentratedSwapCache {
 		return cache
 	}
 	if r.wrapper != nil {
-		c := r.wrapper.GetOrBuildSwapCache(p, ticks, build).(*concentratedSwapCache)
-		if c.tick == p.CurrentTick && c.index == ticks.CurrentTickIndex && c.price.Equal(p.CurrentSqrtPrice) && c.spread.Equal(p.SpreadFactor) {
+		if c, ok := r.wrapper.GetOrBuildSwapCache(p, ticks, func() any { return build() }).(*concentratedSwapCache); ok &&
+			c.tick == p.CurrentTick && c.index == ticks.CurrentTickIndex && c.price.Equal(p.CurrentSqrtPrice) && c.spread.Equal(p.SpreadFactor) {
 			return c
 		}
 	}
 	// Test doubles and callers changing a pool in place get a private cache.
-	return build().(*concentratedSwapCache)
+	return build()
 }
 
 func (c *concentratedSwapCache) bucket(depth int, zeroForOne bool) (ingesttypes.LiquidityDepthsWithRange, bool) {
