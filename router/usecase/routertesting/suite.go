@@ -24,9 +24,9 @@ import (
 	routerrepo "github.com/osmosis-labs/sqs/router/repository"
 
 	"github.com/osmosis-labs/osmosis/osmomath"
-	"github.com/osmosis-labs/osmosis/v32/app"
-	"github.com/osmosis-labs/osmosis/v32/app/apptesting"
-	poolmanagertypes "github.com/osmosis-labs/osmosis/v32/x/poolmanager/types"
+	"github.com/osmosis-labs/osmosis/v33/app"
+	"github.com/osmosis-labs/osmosis/v33/app/apptesting"
+	poolmanagertypes "github.com/osmosis-labs/osmosis/v33/x/poolmanager/types"
 	"github.com/osmosis-labs/sqs/tokens/usecase/pricing"
 )
 
