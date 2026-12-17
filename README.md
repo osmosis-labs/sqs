@@ -169,9 +169,9 @@ curl "http://localhost:9092/pools?IDs=1,2" | jq .
 
 ### Router Resource
 
-1. GET `/router/quote?tokenIn=<tokenIn>&tokenOutDenom=<tokenOutDenom>?singleRoute=<singleRoute>`
+1. GET `/router/quote?tokenIn=<tokenIn>&tokenOutDenom=<tokenOutDenom>&singleRoute=<singleRoute>`
 
-Description: returns the best quote it can compute for the given tokenIn and tokenOutDenom. If `singRoute` parameter is set to true, it gives the best single
+Description: returns the best quote it can compute for the given tokenIn and tokenOutDenom. If `singleRoute` parameter is set to true, it gives the best single
 quote while excluding splits
 
 Parameters:
@@ -180,12 +180,12 @@ Parameters:
 -   `tokenOutDenom` the string representing the denom of the token out
 -   `singleRoute` (optional) boolean flag indicating whether to return single routes (no splits).
     False (splits enabled) by default.
--   `humanReadable` (optional) boolean flag indicating whether a human readable denom is given as opposed to chain.
+-   `humanDenoms` (optional) boolean flag indicating whether a human readable denom is given as opposed to chain.
 
 Response example:
 
 ```bash
-curl "https://sqs.osmosis.zone/router/quote?tokenIn=1000000uosmo&tokenOutDenom=uion?singleRoute=false" | jq .
+curl "https://sqs.osmosis.zone/router/quote?tokenIn=1000000uosmo&tokenOutDenom=uion&singleRoute=false" | jq .
 {
   "amount_in": {
     "denom": "uosmo",
@@ -208,7 +208,7 @@ curl "https://sqs.osmosis.zone/router/quote?tokenIn=1000000uosmo&tokenOutDenom=u
       "in_amount": "1000000"
     }
   ],
-  "effective_fee": "0.006000000000000000"
+  "effective_fee": "0.001000000000000000"
 }
 ```
 
@@ -220,7 +220,7 @@ Parameters:
 
 -   `tokenIn` the string representation of the denom of the token in
 -   `tokenOutDenom` the string representing the denom of the token out
--   `humanReadable` (optional) boolean flag indicating whether a human readable denom is given as opposed to chain.
+-   `humanDenoms` (optional) boolean flag indicating whether a human readable denom is given as opposed to chain.
 
 Response example:
 
@@ -289,7 +289,7 @@ curl "https://sqs.osmosis.zone/router/routes?tokenIn=uosmo&tokenOutDenom=uion" |
 }
 ```
 
-3. GET `/router/custom-direct-quote?tokenIn=<tokenIn>&tokenOutDenom=<tokenOutDenom>&poolIDs=<poolIDs>`
+3. GET `/router/custom-direct-quote?tokenIn=<tokenIn>&tokenOutDenom=<tokenOutDenom>&poolID=<poolID>`
 
 Description: returns the quote over route with the given poolIDs. If such route does not exist, returns error.
 This endpoint does not use the router route search. As a result, it is not affected by the minimum liquidity parameter. As long as the pool exists on-chain, it will return a quote.
@@ -326,7 +326,7 @@ curl "https://sqs.osmosis.zone/router/custom-direct-quote?tokenIn=1000000uosmo&t
       "in_amount": "1000000"
     }
   ],
-  "effective_fee": "0.006000000000000000"
+  "effective_fee": "0.001000000000000000"
 }
 ```
 
@@ -344,11 +344,16 @@ returns metadata for all denoms.
 Response example:
 
 ```bash
-curl "https://sqs.osmosis.zone/tokens/metadata/statom" | jq .
+curl "https://sqs.osmosis.zone/tokens/metadata?denoms=statom" | jq .
 {
-    "chain_denom": "ibc/C140AFD542AE77BD7DCC83F13FDD8C5E5BB8C4929785E6EC2F4C636F98F17901",
-    "human_denom": "statom",
-    "precision": 6
+    "ibc/C140AFD542AE77BD7DCC83F13FDD8C5E5BB8C4929785E6EC2F4C636F98F17901": {
+        "name": "Stride Staked ATOM",
+        "symbol": "stATOM",
+        "coinMinimalDenom": "ibc/C140AFD542AE77BD7DCC83F13FDD8C5E5BB8C4929785E6EC2F4C636F98F17901",
+        "decimals": 6,
+        "preview": false,
+        "coingeckoId": "stride-staked-atom"
+    }
 }
 ```
 
@@ -364,7 +369,7 @@ Response:
 A map where each key is a base denomination (on-chain format), containing another map with a key as the quote denomination (on-chain format) and the value as the spot price.
 
 ```bash
-curl https://sqs.osmosis.zone//tokens/prices?base=wbtc,dydx&humanDenoms=true
+curl "https://sqs.osmosis.zone/tokens/prices?base=wbtc,dydx&humanDenoms=true"
 {
     "ibc/831F0B1BBB1D08A2B75311892876D71565478C532967545476DF4C2D7492E48C": {
         "ibc/D189335C6E4A68B513C10AB227BF1C1D38C746766278BA3EEB4FB14124F1D858": "3.104120355715761583051226000000000000"

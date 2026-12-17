@@ -2,6 +2,7 @@ package usecase
 
 import (
 	"context"
+	"slices"
 	"sort"
 
 	sdk "github.com/cosmos/cosmos-sdk/types"
@@ -13,17 +14,16 @@ import (
 )
 
 // rankRoutesAtSplitShareInGivenOut returns the routes that need the least input to pay out an even split share of
-// tokenOut, without routes that share a pool and cut to maxSplitRoutes. It is the exact-out counterpart of
+// tokenOut, in increasing order of input. It is the exact-out counterpart of
 // rankRoutesAtSplitShare. Routes that cannot pay out the share are left out.
 // Ranking by the full amount alone leaves out routes that cannot fill the whole amount, although they can fill
 // the part of it that a split gives them. The split drops a route from the proportions it cannot fill.
-func rankRoutesAtSplitShareInGivenOut(ctx context.Context, routes []route.RouteImpl, tokenOut sdk.Coin, maxSplitRoutes int) []route.RouteImpl {
+func rankRoutesAtSplitShareInGivenOut(ctx context.Context, routes []route.RouteImpl, tokenOut sdk.Coin, maxSplitRoutes int) []route.RouteWithOutAmount {
 	share, ok := splitShare(tokenOut, maxSplitRoutes)
 	if !ok {
 		return nil
 	}
-	routesWithAmtIn := rankRoutesInGivenOut(ctx, routes, share)
-	return cutRoutesForSplits(maxSplitRoutes, filterAndConvertDuplicatePoolIDRankedRoutes(routesWithAmtIn))
+	return rankRoutesInGivenOut(ctx, routes, share)
 }
 
 // rankRoutesInGivenOut returns the routes that can pay out tokenOut with a positive input, in increasing order of input.
@@ -47,13 +47,14 @@ func rankRoutesInGivenOut(ctx context.Context, routes []route.RouteImpl, tokenOu
 // The chain gives every leg of a split the maximum integer as its input limit, which a CosmWasm pool cannot be sent as
 // funds. So a split of several legs must not start at a CosmWasm pool (the input side of an exact-out route is its
 // last pool). When the best split does, it is computed again without such routes, and fails if they were needed.
-func getBestSplitQuoteInGivenOut(ctx context.Context, rankedRoutes []route.RouteImpl, tokenOut sdk.Coin, maxSplitRoutes int) (domain.Quote, error) {
-	best, err := getBestSplitQuoteInGivenOutAnyInput(ctx, rankedRoutes, tokenOut, maxSplitRoutes)
+func getBestSplitQuoteInGivenOut(ctx context.Context, ranking *routeRanking, tokenOut sdk.Coin, maxSplitRoutes int) (domain.Quote, error) {
+	cache := newSplitCache(tokenOut, ranking, maxSplitRoutes, false)
+	best, err := getBestSplitQuoteInGivenOutAnyInput(ctx, ranking, tokenOut, maxSplitRoutes, cache)
 	if err != nil || len(best.GetRoute()) < 2 || !splitStartsAtCosmWasmPool(best) {
 		return best, err
 	}
-	routes := make([]route.RouteImpl, 0, len(rankedRoutes))
-	for _, r := range rankedRoutes {
+	routes := make([]route.RouteImpl, 0, len(ranking.routes))
+	for _, r := range ranking.routes {
 		if !routeStartsAtCosmWasmPool(r.GetPools()) {
 			routes = append(routes, r)
 		}
@@ -61,7 +62,9 @@ func getBestSplitQuoteInGivenOut(ctx context.Context, rankedRoutes []route.Route
 	if len(routes) == 0 {
 		return nil, domain.ErrNoTokensOut
 	}
-	return getBestSplitQuoteInGivenOutAnyInput(ctx, routes, tokenOut, maxSplitRoutes)
+	retry := *ranking
+	retry.routes = routes
+	return getBestSplitQuoteInGivenOutAnyInput(ctx, &retry, tokenOut, maxSplitRoutes, cache)
 }
 
 // routeStartsAtCosmWasmPool returns true if the input side pool (the last one) of an exact-out route is a CosmWasm pool.
@@ -78,9 +81,12 @@ func splitStartsAtCosmWasmPool(quote domain.Quote) bool {
 	return false
 }
 
-func getBestSplitQuoteInGivenOutAnyInput(ctx context.Context, rankedRoutes []route.RouteImpl, tokenOut sdk.Coin, maxSplitRoutes int) (domain.Quote, error) {
-	wholeRoutes := cutRoutesForSplits(maxSplitRoutes, filterAndConvertDuplicatePoolIDRankedRoutes(rankRoutesInGivenOut(ctx, rankedRoutes, tokenOut)))
-	shareRoutes := rankRoutesAtSplitShareInGivenOut(ctx, rankedRoutes, tokenOut, maxSplitRoutes)
+func getBestSplitQuoteInGivenOutAnyInput(ctx context.Context, ranking *routeRanking, tokenOut sdk.Coin, maxSplitRoutes int, cache *splitCache) (domain.Quote, error) {
+	wholeRoutes := splitCandidates(ranking.routes, ranking.whole, maxSplitRoutes, false)
+	shareRoutes := splitCandidates(ranking.routes, ranking.share, maxSplitRoutes, false)
+	if slices.EqualFunc(wholeRoutes, shareRoutes, sameRoutePools) {
+		shareRoutes = nil
+	}
 
 	var (
 		best    domain.Quote
@@ -90,7 +96,7 @@ func getBestSplitQuoteInGivenOutAnyInput(ctx context.Context, rankedRoutes []rou
 		if len(routes) == 0 {
 			continue
 		}
-		quote, err := getSplitQuoteInGivenOut(ctx, routes, tokenOut)
+		quote, err := getSplitQuoteInGivenOut(ctx, routes, tokenOut, cache)
 		if err != nil {
 			if bestErr == nil {
 				bestErr = err

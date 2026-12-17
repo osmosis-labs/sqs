@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
+	"math/big"
 
 	"github.com/osmosis-labs/osmosis/osmomath"
 	"github.com/osmosis-labs/sqs/domain"
@@ -16,7 +18,7 @@ import (
 	poolmanagertypes "github.com/osmosis-labs/osmosis/v32/x/poolmanager/types"
 
 	errorsmod "cosmossdk.io/errors"
-	"cosmossdk.io/math"
+	sdkmath "cosmossdk.io/math"
 	sdk "github.com/cosmos/cosmos-sdk/types"
 )
 
@@ -140,20 +142,30 @@ func (p *Pool) CalcOutAmtGivenIn(
 		poolAssetOut.Weight,
 	)
 
-	// We ignore the decimal component, as we round down the token amount out.
-	if tokenAmountOut < 0 {
-		return sdk.Coin{}, errorsmod.Wrapf(types.ErrInvalidMathApprox, "token amount must be positive")
-	}
-
-	amountOutDec, err := osmomath.NewDecFromStr(fmt.Sprintf("%f", tokenAmountOut))
+	amount, err := truncateAmountOut(tokenAmountOut)
 	if err != nil {
-		return sdk.Coin{}, errorsmod.Wrapf(err, "failed to parse token amount out: %s", fmt.Sprintf("%f", tokenAmountOut))
+		return sdk.Coin{}, err
 	}
+	return sdk.Coin{Denom: tokenOutDenom, Amount: amount}, nil
+}
 
-	return sdk.Coin{
-		Denom:  tokenOutDenom,
-		Amount: amountOutDec.TruncateInt(),
-	}, nil
+func truncateAmountOut(amount float64) (osmomath.Int, error) {
+	// The upper bound is exclusive. SDK constructors panic on overflow.
+	if math.IsNaN(amount) || amount < 0 || amount >= 1<<sdkmath.MaxBitLen {
+		return osmomath.Int{}, errorsmod.Wrapf(types.ErrInvalidMathApprox, "invalid token amount out: %g", amount)
+	}
+	if amount < 1<<63 {
+		n := int64(amount)
+		// The old %f conversion rounded to six decimals before truncating.
+		// Preserve its carry across an integer boundary for fractional values.
+		if amount != float64(n) && float64(n+1)-amount < 0.0000005 {
+			n++
+		}
+		return osmomath.NewInt(n), nil
+	}
+	// Every float64 this large is already integral.
+	n, _ := big.NewFloat(amount).Int(nil)
+	return sdkmath.NewIntFromBigIntMut(n), nil
 }
 
 func (p *Pool) parsePoolAssetsByDenoms(tokenADenom, tokenBDenom string) (
@@ -234,7 +246,7 @@ func (p *Pool) ChargeTakerFeeExactOut(tokenIn sdk.Coin) (tokenInAfterFee sdk.Coi
 }
 
 // GetTakerFee implements domain.RoutablePool.
-func (p *Pool) GetTakerFee() math.LegacyDec {
+func (p *Pool) GetTakerFee() sdkmath.LegacyDec {
 	return p.TakerFee
 }
 
@@ -254,7 +266,7 @@ func (p *Pool) SetTokenOutDenom(tokenOutDenom string) {
 }
 
 // GetSpreadFactor implements domain.RoutablePool.
-func (p *Pool) GetSpreadFactor() math.LegacyDec {
+func (p *Pool) GetSpreadFactor() sdkmath.LegacyDec {
 	return p.ChainPool.GetSpreadFactor(sdk.Context{})
 }
 

@@ -40,7 +40,9 @@ func NewRoutablePool(pool ingesttypes.PoolI, tokenInDenom string, tokenOutDenom 
 			return nil, err
 		}
 
+		wrapper, _ := pool.(*ingesttypes.PoolWrapper)
 		return &routableConcentratedPoolImpl{
+			wrapper:       wrapper,
 			ChainPool:     concentratedPool,
 			TickModel:     tickModel,
 			TokenInDenom:  tokenInDenom,

@@ -112,6 +112,7 @@ type PoolWrapper struct {
 	aprData     atomic.Pointer[passthroughdomain.PoolAPRDataStatusWrap]
 	feesData    atomic.Pointer[passthroughdomain.PoolFeesDataStatusWrap]
 	tickModel   atomic.Pointer[TickModel]
+	swapCache   atomic.Pointer[poolSwapCache]
 }
 
 func NewPool(chainModel poolmanagertypes.PoolI, sqsModel SQSPool) *PoolWrapper {
@@ -159,6 +160,7 @@ func (p *PoolWrapper) SetUnderlyingPool(model poolmanagertypes.PoolI) {
 	p.sqsModelMu.Lock()
 	p.coreVersion.Add(1)
 	p.chainModel.Store(&model)
+	p.swapCache.Store(nil)
 	p.coreJSON.Store(nil)
 	p.coreVersion.Add(1)
 	p.sqsModelMu.Unlock()
@@ -230,6 +232,33 @@ func (p *PoolWrapper) GetOrBuildCoreJSON(build func(chainModel poolmanagertypes.
 	return build(p.GetUnderlyingPool(), p.GetSQSPoolModel())
 }
 
+// The router owns the cache contents. Key them by both immutable inputs so
+// an in-flight quote cannot reuse a cache belonging to a newer block.
+type poolSwapCache struct {
+	chain poolmanagertypes.PoolI
+	ticks *TickModel
+	value any
+}
+
+// GetOrBuildSwapCache shares the router's concentrated swap data across
+// routable pools. A stale reader can build locally but cannot replace a newer cache.
+func (p *PoolWrapper) GetOrBuildSwapCache(chain poolmanagertypes.PoolI, ticks *TickModel, build func() any) any {
+	cached := p.swapCache.Load()
+	if cached != nil && cached.chain == chain && cached.ticks == ticks {
+		return cached.value
+	}
+	value := build()
+	if p.GetUnderlyingPool() == chain && p.tickModel.Load() == ticks {
+		entry := &poolSwapCache{chain: chain, ticks: ticks, value: value}
+		if !p.swapCache.CompareAndSwap(cached, entry) {
+			if other := p.swapCache.Load(); other != nil && other.chain == chain && other.ticks == ticks {
+				return other.value
+			}
+		}
+	}
+	return value
+}
+
 // GetTickModel implements PoolI.
 func (p *PoolWrapper) GetTickModel() (*TickModel, error) {
 	if p.GetType() != poolmanagertypes.Concentrated {
@@ -252,6 +281,7 @@ func (p *PoolWrapper) Incentive() api.IncentiveType {
 // SetTickModel implements PoolI.
 func (p *PoolWrapper) SetTickModel(tickModel *TickModel) error {
 	p.tickModel.Store(tickModel)
+	p.swapCache.Store(nil)
 
 	return nil
 }
