@@ -288,6 +288,19 @@ func (c *concentratedSwapCache) finish(price osmomath.BigDec, liquidity, remaini
 		return next, c.withSpread(in), out
 	}
 	if !c.spread.IsZero() {
+		// As in v33: when the rounded-up input exceeds a fractional remaining
+		// amount, move the price only as far as the whole units of remaining
+		// pay for. The leftover fraction is charged as spread reward.
+		if in.GT(remaining) {
+			net := osmomath.NewBigDecFromDecMulDec(remaining.TruncateDec(), c.oneMinusSpread)
+			if zeroForOne {
+				next = clmath.GetNextSqrtPriceFromAmount0InRoundingUp(price, osmomath.BigDecFromDec(liquidity), net)
+			} else {
+				next = clmath.GetNextSqrtPriceFromAmount1InRoundingDown(price, liquidity, net)
+			}
+			deltaIn, deltaOut = swapDeltas(price, next, liquidity, zeroForOne)
+			in, out = deltaIn.DecRoundUp(), deltaOut.Dec()
+		}
 		// On a partial fill the fee is exactly remaining - in.
 		if in.GT(remaining) {
 			panic(fmt.Errorf("spread factor charge must be non-negative, was (%s), if figure is more than -1 this panic is known and not an issue", remaining.Sub(in)))
