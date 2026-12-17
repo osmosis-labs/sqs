@@ -32,9 +32,10 @@ func (r *routableAlloyTransmuterPoolImpl) CheckStaticRateLimiter(tokenInCoin, to
 }
 
 func GetTickToSqrtPrice(tick int64) (osmomath.BigDec, error) {
-	return getTickToSqrtPrice(tick)
+	return tickToSqrtPriceCache.get(tick)
 }
 
 func IsTickToSqrtPriceCached(tick int64) bool {
-	return tickToSqrtPriceCache.Contains(tick)
+	entry := tickToSqrtPriceCache.slot(tick).Load()
+	return entry != nil && entry.tick == tick
 }

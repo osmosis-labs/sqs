@@ -123,7 +123,7 @@ func (r *routerUseCaseImpl) GetOptimalQuoteOutGivenIn(ctx context.Context, token
 
 	var (
 		topSingleRouteQuote domain.Quote
-		rankedRoutes        []route.RouteImpl
+		ranking             *routeRanking
 	)
 
 	// If no cached candidate routes are found, we attempt to
@@ -132,7 +132,7 @@ func (r *routerUseCaseImpl) GetOptimalQuoteOutGivenIn(ctx context.Context, token
 		options.MinPoolLiquidityCap = r.getQuoteMinPoolLiquidityCapFilter(tokenIn.Denom, tokenOutDenom, options.MinPoolLiquidityCap)
 
 		// Find candidate routes and rank them by direct quotes.
-		topSingleRouteQuote, rankedRoutes, err = r.computeAndRankRoutesByDirectQuoteOutGivenIn(ctx, tokenIn, tokenOutDenom, options)
+		topSingleRouteQuote, ranking, err = r.computeAndRankRoutesByDirectQuoteOutGivenIn(ctx, tokenIn, tokenOutDenom, options)
 		if err != nil {
 			return nil, err
 		}
@@ -143,26 +143,26 @@ func (r *routerUseCaseImpl) GetOptimalQuoteOutGivenIn(ctx context.Context, token
 		onAllRoutesFailed := func() {
 			r.invalidateExactInRouteCaches(tokenIn, tokenOutDenom, options.MaxSplitRoutes)
 		}
-		topSingleRouteQuote, rankedRoutes, err = r.rankRoutesByDirectQuoteOutGivenIn(ctx, candidateRankedRoutes, tokenIn, tokenOutDenom, options.MaxSplitRoutes, onAllRoutesFailed)
+		topSingleRouteQuote, ranking, err = r.rankRoutesByDirectQuoteOutGivenIn(ctx, candidateRankedRoutes, tokenIn, tokenOutDenom, options.MaxSplitRoutes, onAllRoutesFailed)
 		if err != nil {
 			return nil, err
 		}
 	}
 
-	if len(rankedRoutes) == 1 || options.MaxSplitRoutes == domain.DisableSplitRoutes {
+	if len(ranking.routes) == 1 || options.MaxSplitRoutes == domain.DisableSplitRoutes {
 		return validateQuoteAmountOut(topSingleRouteQuote)
 	}
 
 	// Filter out generalized cosmWasm pool routes
-	rankedRoutes = filterOutGeneralizedCosmWasmPoolRoutes(rankedRoutes)
+	ranking.routes = filterOutGeneralizedCosmWasmPoolRoutes(ranking.routes)
 
 	// If filtering leads to a single route left, return it.
-	if len(rankedRoutes) == 1 {
+	if len(ranking.routes) == 1 {
 		return validateQuoteAmountOut(topSingleRouteQuote)
 	}
 
 	// Compute split route quote
-	topSplitQuote, err := getBestSplitQuote(ctx, rankedRoutes, tokenIn, options.MaxSplitRoutes)
+	topSplitQuote, err := getBestSplitQuote(ctx, ranking, tokenIn, options.MaxSplitRoutes)
 	if err != nil {
 		// If error occurs in splits, return the single route quote
 		// rather than failing.
@@ -233,26 +233,26 @@ func (r *routerUseCaseImpl) GetOptimalQuoteInGivenOut(ctx context.Context, token
 		}
 	}
 
-	topSingleRouteQuote, rankedRoutes, err := r.computeAndRankRoutesByDirectQuoteInGivenOut(ctx, desiredOut, inputDenom, options)
+	topSingleRouteQuote, ranking, err := r.computeAndRankRoutesByDirectQuoteInGivenOut(ctx, desiredOut, inputDenom, options)
 	if err != nil {
 		return nil, err
 	}
 
 	// Single route, or splitting disabled: return the single best route.
-	if len(rankedRoutes) == 1 || options.MaxSplitRoutes == domain.DisableSplitRoutes {
+	if len(ranking.routes) == 1 || options.MaxSplitRoutes == domain.DisableSplitRoutes {
 		return topSingleRouteQuote, nil
 	}
 
 	// Filter out generalized cosmWasm pool routes (consistent with the out-given-in path).
-	rankedRoutes = filterOutGeneralizedCosmWasmPoolRoutes(rankedRoutes)
+	ranking.routes = filterOutGeneralizedCosmWasmPoolRoutes(ranking.routes)
 
 	// If filtering leaves a single route, return it.
-	if len(rankedRoutes) == 1 {
+	if len(ranking.routes) == 1 {
 		return topSingleRouteQuote, nil
 	}
 
 	// Compute the split-route quote that minimises the required input for the desired output.
-	topSplitQuote, err := getBestSplitQuoteInGivenOut(ctx, rankedRoutes, desiredOut, options.MaxSplitRoutes)
+	topSplitQuote, err := getBestSplitQuoteInGivenOut(ctx, ranking, desiredOut, options.MaxSplitRoutes)
 	if err != nil {
 		// If the split computation fails, fall back to the single best route rather than
 		// failing the quote.
@@ -402,7 +402,7 @@ func filterAndConvertDuplicatePoolIDRankedRoutes(rankedRoutes []route.RouteWithO
 // - fails to convert candidate routes to routes
 // - fails to estimate direct quotes
 // onAllRoutesFailed, if not nil, is called when every route fails to estimate a direct quote.
-func (r *routerUseCaseImpl) rankRoutesByDirectQuoteOutGivenIn(ctx context.Context, candidateRoutes ingesttypes.CandidateRoutes, tokenIn sdk.Coin, tokenOutDenom string, maxSplitRoutes int, onAllRoutesFailed func()) (domain.Quote, []route.RouteImpl, error) {
+func (r *routerUseCaseImpl) rankRoutesByDirectQuoteOutGivenIn(ctx context.Context, candidateRoutes ingesttypes.CandidateRoutes, tokenIn sdk.Coin, tokenOutDenom string, maxSplitRoutes int, onAllRoutesFailed func()) (domain.Quote, *routeRanking, error) {
 	// Note that retrieving pools and taker fees is done in separate transactions.
 	// This is fine because taker fees don't change often.
 	routes, err := r.poolsUsecase.GetRoutesFromCandidates(candidateRoutes, tokenIn.Denom, tokenOutDenom)
@@ -415,11 +415,8 @@ func (r *routerUseCaseImpl) rankRoutesByDirectQuoteOutGivenIn(ctx context.Contex
 		return nil, nil, fmt.Errorf("%w, tokenOutDenom (%s)", err, tokenOutDenom)
 	}
 
-	// Rank by the full amount, then add the routes that rank best at a split share.
-	rankedRoutes := cutRoutesForSplits(maxSplitRoutes, filterAndConvertDuplicatePoolIDRankedRoutes(routesWithAmtOut))
-	rankedRoutes = appendMissingRoutes(rankedRoutes, rankRoutesAtSplitShare(ctx, routes, tokenIn, maxSplitRoutes))
-
-	return topQuote, rankedRoutes, nil
+	byShare := rankRoutesAtSplitShare(ctx, routes, tokenIn, maxSplitRoutes)
+	return topQuote, newRouteRanking(routesWithAmtOut, byShare, maxSplitRoutes), nil
 }
 
 // splitShare returns the amount of tokenIn that each route swaps in an even split over maxSplitRoutes routes.
@@ -436,10 +433,10 @@ func splitShare(tokenIn sdk.Coin, maxSplitRoutes int) (sdk.Coin, bool) {
 }
 
 // rankRoutesAtSplitShare returns the routes that rank best when each swaps an even split share of tokenIn,
-// without routes that share a pool and cut to maxSplitRoutes. Routes that fail to quote at the share are left out.
+// excluding routes that fail to quote at the share.
 // Ranking by the full amount alone can fill the split routes with routes that are best for the whole amount
 // but worse than others for the part of it a split gives them.
-func rankRoutesAtSplitShare(ctx context.Context, routes route.RouteImpls, tokenIn sdk.Coin, maxSplitRoutes int) []route.RouteImpl {
+func rankRoutesAtSplitShare(ctx context.Context, routes route.RouteImpls, tokenIn sdk.Coin, maxSplitRoutes int) []route.RouteWithOutAmount {
 	share, ok := splitShare(tokenIn, maxSplitRoutes)
 	if !ok {
 		return nil
@@ -448,7 +445,7 @@ func rankRoutesAtSplitShare(ctx context.Context, routes route.RouteImpls, tokenI
 	sort.SliceStable(routesWithAmtOut, func(i, j int) bool {
 		return routesWithAmtOut[i].OutAmount.GT(routesWithAmtOut[j].OutAmount)
 	})
-	return cutRoutesForSplits(maxSplitRoutes, filterAndConvertDuplicatePoolIDRankedRoutes(routesWithAmtOut))
+	return routesWithAmtOut
 }
 
 // appendMissingRoutes returns routes followed by the routes of extra that routes does not hold.
@@ -480,20 +477,18 @@ func sameRoutePools(a, b route.RouteImpl) bool {
 // the best routes by the amount out of tokenIn as a whole, and the best by the amount out of an even split share.
 // Each set is filtered for shared pools on its own, since rankedRoutes joins two rankings and two of its routes
 // can share a pool even when it holds no more routes than maxSplitRoutes.
-func getBestSplitQuote(ctx context.Context, rankedRoutes []route.RouteImpl, tokenIn sdk.Coin, maxSplitRoutes int) (domain.Quote, error) {
-	byWhole, _ := route.RouteImpls(rankedRoutes).CalculateTokenOutByTokenIn(ctx, tokenIn)
-	sort.SliceStable(byWhole, func(i, j int) bool { return byWhole[i].OutAmount.GT(byWhole[j].OutAmount) })
-	wholeRoutes := cutRoutesForSplits(maxSplitRoutes, filterAndConvertDuplicatePoolIDRankedRoutes(byWhole))
-	shareRoutes := rankRoutesAtSplitShare(ctx, rankedRoutes, tokenIn, maxSplitRoutes)
-
-	wholeQuote, wholeErr := getSplitQuote(ctx, wholeRoutes, tokenIn)
+func getBestSplitQuote(ctx context.Context, ranking *routeRanking, tokenIn sdk.Coin, maxSplitRoutes int) (domain.Quote, error) {
+	wholeRoutes := splitCandidates(ranking.routes, ranking.whole, maxSplitRoutes, true)
+	shareRoutes := splitCandidates(ranking.routes, ranking.share, maxSplitRoutes, true)
+	cache := newSplitCache(tokenIn, ranking, maxSplitRoutes, true)
+	wholeQuote, wholeErr := getSplitQuote(ctx, wholeRoutes, tokenIn, cache)
 	if len(shareRoutes) == 0 || len(appendMissingRoutes(slices.Clone(wholeRoutes), shareRoutes)) == len(wholeRoutes) {
 		if wholeErr == nil && !hasPositiveAmountOut(wholeQuote) {
 			return nil, domain.ErrNoTokensOut
 		}
 		return wholeQuote, wholeErr
 	}
-	shareQuote, shareErr := getSplitQuote(ctx, shareRoutes, tokenIn)
+	shareQuote, shareErr := getSplitQuote(ctx, shareRoutes, tokenIn, cache)
 	wholeOK, shareOK := wholeErr == nil && hasPositiveAmountOut(wholeQuote), shareErr == nil && hasPositiveAmountOut(shareQuote)
 	switch {
 	case shareOK && (!wholeOK || shareQuote.GetAmountOut().Amount.GT(wholeQuote.GetAmountOut().Amount)):
@@ -528,7 +523,7 @@ func hasPositiveAmountOut(quote domain.Quote) bool {
 // - fails to convert candidate routes to routes
 // - fails to estimate direct quotes
 // onAllRoutesFailed, if not nil, is called when every route fails to estimate a direct quote.
-func (r *routerUseCaseImpl) rankRoutesByDirectQuoteInGivenOut(ctx context.Context, candidateRoutes ingesttypes.CandidateRoutes, tokenOut sdk.Coin, tokenInDenom string, maxSplitRoutes int, onAllRoutesFailed func()) (domain.Quote, []route.RouteImpl, error) {
+func (r *routerUseCaseImpl) rankRoutesByDirectQuoteInGivenOut(ctx context.Context, candidateRoutes ingesttypes.CandidateRoutes, tokenOut sdk.Coin, tokenInDenom string, maxSplitRoutes int, onAllRoutesFailed func()) (domain.Quote, *routeRanking, error) {
 	// Note that retrieving pools and taker fees is done in separate transactions.
 	// This is fine because taker fees don't change often.
 	routes, err := r.poolsUsecase.GetRoutesFromCandidatesInGivenOut(candidateRoutes)
@@ -541,19 +536,12 @@ func (r *routerUseCaseImpl) rankRoutesByDirectQuoteInGivenOut(ctx context.Contex
 		return nil, nil, fmt.Errorf("%w, tokenOutDenom (%s)", err, tokenInDenom)
 	}
 
-	// Update ranked routes with filtered ranked routes
-	allRoutes := routes
-	routes = filterAndConvertDuplicatePoolIDRankedRoutes(routesWithAmtOut)
-
-	// Cut routes for splits, then add the routes that rank best at a split share.
-	routes = cutRoutesForSplits(maxSplitRoutes, routes)
-	routes = appendMissingRoutes(routes, rankRoutesAtSplitShareInGivenOut(ctx, allRoutes, tokenOut, maxSplitRoutes))
-
-	return topQuote, routes, nil
+	byShare := rankRoutesAtSplitShareInGivenOut(ctx, routes, tokenOut, maxSplitRoutes)
+	return topQuote, newRouteRanking(routesWithAmtOut, byShare, maxSplitRoutes), nil
 }
 
 // computeAndRankRoutesByDirectQuoteOutGivenIn computes candidate routes and ranks them by token out after estimating direct quotes.
-func (r *routerUseCaseImpl) computeAndRankRoutesByDirectQuoteOutGivenIn(ctx context.Context, tokenIn sdk.Coin, tokenOutDenom string, routingOptions domain.RouterOptions) (domain.Quote, []route.RouteImpl, error) {
+func (r *routerUseCaseImpl) computeAndRankRoutesByDirectQuoteOutGivenIn(ctx context.Context, tokenIn sdk.Coin, tokenOutDenom string, routingOptions domain.RouterOptions) (domain.Quote, *routeRanking, error) {
 	tokenInOrderOfMagnitude := GetPrecomputeOrderOfMagnitude(tokenIn.Amount)
 
 	candidateRouteSearchOptions := domain.CandidateRouteSearchOptions{
@@ -594,20 +582,19 @@ func (r *routerUseCaseImpl) computeAndRankRoutesByDirectQuoteOutGivenIn(ctx cont
 	}
 
 	// Rank candidate routes by estimating direct quotes
-	topSingleRouteQuote, rankedRoutes, err := r.rankRoutesByDirectQuoteOutGivenIn(ctx, candidateRoutes, tokenIn, tokenOutDenom, routingOptions.MaxSplitRoutes, onAllRoutesFailed)
+	topSingleRouteQuote, ranking, err := r.rankRoutesByDirectQuoteOutGivenIn(ctx, candidateRoutes, tokenIn, tokenOutDenom, routingOptions.MaxSplitRoutes, onAllRoutesFailed)
 	if err != nil {
 		r.logger.Error("error getting ranked routes", zap.Error(err))
 		return nil, nil, err
 	}
 
-	if len(rankedRoutes) == 0 {
+	if len(ranking.routes) == 0 {
 		return nil, nil, fmt.Errorf("no ranked routes found")
 	}
 
-	// Convert ranked routes back to candidate for caching
-	convertedCandidateRoutes := convertRankedToCandidateRoutes(rankedRoutes)
-
-	if len(rankedRoutes) > 0 {
+	if !routingOptions.DisableCache {
+		// Only path information is shared between requests.
+		convertedCandidateRoutes := convertRankedToCandidateRoutes(ranking.routes)
 		// We would like to always consider the canonical orderbook route so that if new limits appear
 		// we can detect them. Oterwise, our cache would have to expire to detect them.
 		if !convertedCandidateRoutes.ContainsCanonicalOrderbook && candidateRoutes.ContainsCanonicalOrderbook {
@@ -620,16 +607,14 @@ func (r *routerUseCaseImpl) computeAndRankRoutesByDirectQuoteOutGivenIn(ctx cont
 			}
 		}
 
-		if !routingOptions.DisableCache {
-			domain.SQSRoutesCacheWritesCounter.WithLabelValues(requestURLPath, rankedRouteCacheLabel).Inc()
-			r.rankedRouteCache.Set(formatRankedRouteCacheKey(domain.TokenSwapMethodExactIn, tokenIn.Denom, tokenOutDenom, tokenInOrderOfMagnitude, routingOptions.MaxSplitRoutes), convertedCandidateRoutes, time.Duration(routingOptions.RankedRouteCacheExpirySeconds)*time.Second)
-		}
+		domain.SQSRoutesCacheWritesCounter.WithLabelValues(requestURLPath, rankedRouteCacheLabel).Inc()
+		r.rankedRouteCache.Set(formatRankedRouteCacheKey(domain.TokenSwapMethodExactIn, tokenIn.Denom, tokenOutDenom, tokenInOrderOfMagnitude, routingOptions.MaxSplitRoutes), convertedCandidateRoutes, time.Duration(routingOptions.RankedRouteCacheExpirySeconds)*time.Second)
 	}
 
-	return topSingleRouteQuote, rankedRoutes, nil
+	return topSingleRouteQuote, ranking, nil
 }
 
-func (r *routerUseCaseImpl) computeAndRankRoutesByDirectQuoteInGivenOut(ctx context.Context, tokenOut sdk.Coin, tokenInDenom string, routingOptions domain.RouterOptions) (domain.Quote, []route.RouteImpl, error) {
+func (r *routerUseCaseImpl) computeAndRankRoutesByDirectQuoteInGivenOut(ctx context.Context, tokenOut sdk.Coin, tokenInDenom string, routingOptions domain.RouterOptions) (domain.Quote, *routeRanking, error) {
 	candidateRouteSearchOptions := domain.CandidateRouteSearchOptions{
 		MaxRoutes:           routingOptions.MaxRoutes,
 		MaxPoolsPerRoute:    routingOptions.MaxPoolsPerRoute,
@@ -666,13 +651,13 @@ func (r *routerUseCaseImpl) computeAndRankRoutesByDirectQuoteInGivenOut(ctx cont
 	}
 
 	// Rank candidate routes by estimating direct quotes
-	topSingleRouteQuote, rankedRoutes, err := r.rankRoutesByDirectQuoteInGivenOut(ctx, candidateRoutes, tokenOut, tokenInDenom, routingOptions.MaxSplitRoutes, onAllRoutesFailed)
+	topSingleRouteQuote, ranking, err := r.rankRoutesByDirectQuoteInGivenOut(ctx, candidateRoutes, tokenOut, tokenInDenom, routingOptions.MaxSplitRoutes, onAllRoutesFailed)
 	if err != nil {
 		r.logger.Error("error getting ranked routes", zap.Error(err))
 		return nil, nil, err
 	}
 
-	if len(rankedRoutes) == 0 {
+	if len(ranking.routes) == 0 {
 		return nil, nil, fmt.Errorf("no ranked routes found")
 	}
 
@@ -680,7 +665,7 @@ func (r *routerUseCaseImpl) computeAndRankRoutesByDirectQuoteInGivenOut(ctx cont
 	// keep only each pool's token out denom, which is not enough to rebuild an exact out route. Entries
 	// written here were never read, and so never expired either.
 
-	return topSingleRouteQuote, rankedRoutes, nil
+	return topSingleRouteQuote, ranking, nil
 }
 
 var (

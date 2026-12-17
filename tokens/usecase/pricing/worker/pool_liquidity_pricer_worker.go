@@ -2,6 +2,7 @@ package worker
 
 import (
 	"context"
+	"fmt"
 	"maps"
 	"slices"
 	"strings"
@@ -14,7 +15,6 @@ import (
 
 	"github.com/osmosis-labs/sqs/domain"
 	"github.com/osmosis-labs/sqs/domain/mvc"
-	stdosmomath "github.com/osmosis-labs/sqs/domain/osmomath"
 	"github.com/osmosis-labs/sqs/domain/recovery"
 	ingesttypes "github.com/osmosis-labs/sqs/ingest/types"
 	"github.com/osmosis-labs/sqs/log"
@@ -144,13 +144,21 @@ func (p *poolLiquidityPricerWorker) OnPricingUpdate(ctx context.Context, height 
 func (p *poolLiquidityPricerWorker) RepriceDenomsMetadata(updateHeight uint64, blockPriceUpdates domain.PricesResult, quoteDenom string, blockPoolMetadata domain.BlockPoolMetadata) domain.PoolDenomMetaDataMap {
 	blockTokenMetadataUpdates := make(domain.PoolDenomMetaDataMap, len(blockPoolMetadata.UpdatedDenoms))
 
-	// Iterate over the denoms updated within the block
+	// Updated denoms can have balances in pools that did not change this block.
+	// Collect those IDs from the liquidity map, not just blockPoolMetadata.PoolIDs.
+	effects := make(poolEffects)
+	for denom := range blockPoolMetadata.UpdatedDenoms {
+		if !p.shouldSkipDenomRepricing(denom, updateHeight) && !blockPriceUpdates.GetPriceForDenom(denom, quoteDenom).IsZero() {
+			effects.collect(blockPoolMetadata.DenomPoolLiquidityMap[denom])
+		}
+	}
+	p.pricePoolEffects(effects, blockPriceUpdates, quoteDenom)
+
 	for updatedBlockDenom := range blockPoolMetadata.UpdatedDenoms {
-		if shouldSkipDenom := p.shouldSkipDenomRepricing(updatedBlockDenom, updateHeight); shouldSkipDenom {
+		if p.shouldSkipDenomRepricing(updatedBlockDenom, updateHeight) {
 			continue
 		}
-
-		poolDenomMetaData, err := p.CreatePoolDenomMetaData(updatedBlockDenom, updateHeight, blockPriceUpdates, quoteDenom, blockPoolMetadata)
+		poolDenomMetaData, err := p.createPoolDenomMetaData(updatedBlockDenom, blockPriceUpdates, quoteDenom, blockPoolMetadata, effects)
 		if err != nil {
 			p.logger.Debug("error creating denom meta data", zap.Error(err))
 		}
@@ -167,10 +175,14 @@ func (p *poolLiquidityPricerWorker) RepriceDenomsMetadata(updateHeight uint64, b
 
 // CreatePoolDenomMetaData implements domain.PoolLiquidityPricerWorker
 func (p *poolLiquidityPricerWorker) CreatePoolDenomMetaData(updatedBlockDenom string, updateHeight uint64, blockPriceUpdates domain.PricesResult, quoteDenom string, blockPoolMetadata domain.BlockPoolMetadata) (domain.PoolDenomMetaData, error) {
+	return p.createPoolDenomMetaData(updatedBlockDenom, blockPriceUpdates, quoteDenom, blockPoolMetadata, nil)
+}
+
+func (p *poolLiquidityPricerWorker) createPoolDenomMetaData(updatedBlockDenom string, blockPriceUpdates domain.PricesResult, quoteDenom string, blockPoolMetadata domain.BlockPoolMetadata, effects poolEffects) (domain.PoolDenomMetaData, error) {
 	price := blockPriceUpdates.GetPriceForDenom(updatedBlockDenom, quoteDenom)
 
 	// Retrieve liquidity from block pool metadata.
-	// Assummed zero if does not exist.
+	// Assumed zero if does not exist.
 	totalLiquidityForDenom := osmomath.ZeroInt()
 	blockPoolDenomLiquidityData, ok := blockPoolMetadata.DenomPoolLiquidityMap[updatedBlockDenom]
 	if ok {
@@ -197,96 +209,97 @@ func (p *poolLiquidityPricerWorker) CreatePoolDenomMetaData(updatedBlockDenom st
 		}
 	}
 
-	totalEffectiveLiquidityCap, err := p.computeEffectiveLiquidityCap(blockPoolDenomLiquidityData, blockPriceUpdates, quoteDenom, updatedBlockDenom, price)
-	if err != nil {
-		return result, nil // on error we just skip the effective liquidity cap
+	if effects == nil {
+		// Standalone calls have no batch to reuse.
+		effects = make(poolEffects)
+		effects.collect(blockPoolDenomLiquidityData)
+		p.pricePoolEffects(effects, blockPriceUpdates, quoteDenom)
 	}
-
-	result.TotalEffectiveLiquidityCap = totalEffectiveLiquidityCap.TruncateInt()
-
+	total, err := p.computeEffectiveLiquidityCap(blockPoolDenomLiquidityData, effects, updatedBlockDenom, price)
+	if err == nil {
+		result.TotalEffectiveLiquidityCap = total.TruncateInt()
+	}
 	return result, nil
 }
 
-// computeEffectiveLiquidityCap computes the effective liquidity cap for the given denom.
-// Effective liquidity cap is the sum of the liquidity capitalization for each pool
-// where the ratio of the minimum to maximum balance is greater than 0.01.
-// If an error occurs preventing the calculation of the effective liquidity cap,
-// the function returns the first error encountered.
-func (p *poolLiquidityPricerWorker) computeEffectiveLiquidityCap(
-	blockPoolDenomLiquidityData domain.DenomPoolLiquidityData,
-	blockPriceUpdates domain.PricesResult,
-	quoteDenom string,
-	updatedBlockDenom string,
-	price osmomath.BigDec,
-) (osmomath.Dec, error) {
-	var errors []error
-	totalEffectiveLiquidityCap := osmomath.ZeroDec()
-	for poolID, balance := range blockPoolDenomLiquidityData.Pools {
-		// A pool drained of this denom (or the zero entry of an alloyed LP share's
-		// minting pool) contributes nothing.
+// Effectiveness depends on the pool and this update's prices, not the denom
+// whose cap is being computed. A partial pricing error can coexist with a
+// usable balance ratio, so keep both until the denom total is known.
+type poolEffect struct {
+	effective bool
+	err       error
+}
+type poolEffects map[uint64]poolEffect
+
+func (effects poolEffects) collect(data domain.DenomPoolLiquidityData) {
+	for id, balance := range data.Pools {
+		if !balance.IsNil() && !balance.IsZero() {
+			effects[id] = poolEffect{}
+		}
+	}
+}
+
+func (p *poolLiquidityPricerWorker) pricePoolEffects(effects poolEffects, prices domain.PricesResult, quoteDenom string) {
+	if len(effects) == 0 {
+		return
+	}
+	pools, _, err := p.poolHandler.GetPools(domain.WithPoolIDFilter(slices.Collect(maps.Keys(effects))))
+	if err != nil {
+		for id := range effects {
+			effects[id] = poolEffect{err: err}
+		}
+		return
+	}
+	threshold := osmomath.NewBigDecWithPrec(1, 2)
+	for _, pool := range pools {
+		var effect poolEffect
+		var minBalance, maxBalance osmomath.BigDec
+		for _, coin := range pool.GetSQSPoolModel().Balances {
+			// The scaling lookup also checks that metadata is available.
+			scale, err := p.tokensUsecase.GetChainScalingFactorByDenomMut(coin.Denom)
+			if err == nil && (scale.IsNil() || !scale.IsPositive()) {
+				err = fmt.Errorf("invalid scaling factor for %s", coin.Denom)
+			}
+			if err != nil {
+				if effect.err == nil {
+					effect.err = err
+				}
+				continue
+			}
+			price := prices.GetPriceForDenom(coin.Denom, quoteDenom)
+			normalized := osmomath.BigDecFromSDKInt(coin.Amount).QuoMut(osmomath.BigDecFromDec(scale)).MulMut(price)
+			if minBalance.IsNil() || normalized.LT(minBalance) {
+				minBalance = normalized
+			}
+			if maxBalance.IsNil() || normalized.GT(maxBalance) {
+				maxBalance = normalized
+			}
+		}
+		// Empty pools and pools with only zero prices contribute nothing.
+		effect.effective = !maxBalance.IsNil() && !maxBalance.IsZero() && minBalance.Quo(maxBalance).GT(threshold)
+		effects[pool.GetId()] = effect
+	}
+}
+
+func (p *poolLiquidityPricerWorker) computeEffectiveLiquidityCap(data domain.DenomPoolLiquidityData, effects poolEffects, denom string, price osmomath.BigDec) (osmomath.Dec, error) {
+	total := osmomath.ZeroDec()
+	var firstErr error
+	for id, balance := range data.Pools {
 		if balance.IsNil() || balance.IsZero() {
 			continue
 		}
-
-		pool, _, err := p.poolHandler.GetPools(domain.WithPoolIDFilter([]uint64{poolID}))
-		if err != nil {
-			errors = append(errors, err)
-			continue
+		effect := effects[id]
+		if firstErr == nil {
+			firstErr = effect.err
 		}
-		if len(pool) == 0 {
-			continue
+		if effect.effective {
+			total = total.AddMut(p.liquidityPricer.PriceCoin(sdk.NewCoin(denom, balance), price))
 		}
-
-		var balances []osmomath.BigDec
-		for _, coin := range pool[0].GetSQSPoolModel().Balances {
-			metadata, err := p.tokensUsecase.GetMetadataByChainDenom(coin.Denom)
-			if err != nil {
-				errors = append(errors, err)
-				continue
-			}
-
-			amount, err := osmomath.NewBigDecFromStr(coin.Amount.String())
-			if err != nil {
-				errors = append(errors, err)
-				continue
-			}
-
-			price := blockPriceUpdates.GetPriceForDenom(coin.Denom, quoteDenom)
-
-			normalized := amount.Quo(osmomath.NewBigDec(10).PowerInteger(uint64(metadata.Precision))).Mul(price)
-
-			balances = append(balances, normalized)
-		}
-
-		// An emptied pool has no balances to compare. MinBigDec and MaxBigDec return an
-		// uninitialised BigDec for an empty input, which panics on use.
-		if len(balances) == 0 {
-			continue
-		}
-
-		min := stdosmomath.MinBigDec(balances...)
-		max := stdosmomath.MaxBigDec(balances...)
-		if max.IsZero() {
-			continue // skip if max is zero
-		}
-
-		ratio := min.Quo(max)
-		threshold := osmomath.NewBigDecWithPrec(1, 2) // 0.01
-		if ratio.LTE(threshold) {
-			continue // skip if ratio is less than 0.01
-		}
-
-		liquidityCapitalization := p.liquidityPricer.PriceCoin(sdk.NewCoin(updatedBlockDenom, balance), price)
-		totalEffectiveLiquidityCap = totalEffectiveLiquidityCap.Add(liquidityCapitalization)
 	}
-
-	// If there are errors and the total effective liquidity cap is zero,
-	// return the first error.
-	if len(errors) > 0 && totalEffectiveLiquidityCap.IsZero() {
-		return osmomath.ZeroDec(), errors[0]
+	if total.IsZero() {
+		return total, firstErr
 	}
-
-	return totalEffectiveLiquidityCap, nil
+	return total, nil
 }
 
 // shouldSkipDenomRepricing returns true if the denom repricing should be skipped.

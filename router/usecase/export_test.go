@@ -95,19 +95,27 @@ func SortPools(pools []ingesttypes.PoolI, transmuterCodeIDs map[uint64]struct{},
 }
 
 func GetSplitQuote(ctx context.Context, routes []route.RouteImpl, tokenIn sdk.Coin) (domain.Quote, error) {
-	return getSplitQuote(ctx, routes, tokenIn)
+	return getSplitQuote(ctx, routes, tokenIn, newSplitCache(tokenIn, &routeRanking{routes: routes}, 0, true))
 }
 
 func GetSplitQuoteInGivenOut(ctx context.Context, routes []route.RouteImpl, tokenOut sdk.Coin) (domain.Quote, error) {
-	return getSplitQuoteInGivenOut(ctx, routes, tokenOut)
+	return getSplitQuoteInGivenOut(ctx, routes, tokenOut, newSplitCache(tokenOut, &routeRanking{routes: routes}, 0, false))
 }
 
 func (r *routerUseCaseImpl) RankRoutesByDirectQuoteOutGivenIn(ctx context.Context, candidateRoutes ingesttypes.CandidateRoutes, tokenIn sdk.Coin, tokenOutDenom string, maxRoutes int) (domain.Quote, []route.RouteImpl, error) {
-	return r.rankRoutesByDirectQuoteOutGivenIn(ctx, candidateRoutes, tokenIn, tokenOutDenom, maxRoutes, nil)
+	quote, ranking, err := r.rankRoutesByDirectQuoteOutGivenIn(ctx, candidateRoutes, tokenIn, tokenOutDenom, maxRoutes, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	return quote, ranking.routes, nil
 }
 
 func (r *routerUseCaseImpl) RankRoutesByDirectQuoteInGivenOut(ctx context.Context, candidateRoutes ingesttypes.CandidateRoutes, tokenOut sdk.Coin, tokenInDenom string, maxRoutes int) (domain.Quote, []route.RouteImpl, error) {
-	return r.rankRoutesByDirectQuoteInGivenOut(ctx, candidateRoutes, tokenOut, tokenInDenom, maxRoutes, nil)
+	quote, ranking, err := r.rankRoutesByDirectQuoteInGivenOut(ctx, candidateRoutes, tokenOut, tokenInDenom, maxRoutes, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	return quote, ranking.routes, nil
 }
 
 func CutRoutesForSplits(maxSplitRoutes int, routes []route.RouteImpl) []route.RouteImpl {
@@ -132,7 +140,12 @@ func (r *routerUseCaseImpl) SetRankedRouteCacheToMock(method domain.TokenSwapMet
 }
 
 func GetBestSplitQuoteInGivenOut(ctx context.Context, rankedRoutes []route.RouteImpl, tokenOut sdk.Coin, maxSplitRoutes int) (domain.Quote, error) {
-	return getBestSplitQuoteInGivenOut(ctx, rankedRoutes, tokenOut, maxSplitRoutes)
+	ranking := &routeRanking{
+		routes: rankedRoutes,
+		whole:  rankRoutesInGivenOut(ctx, rankedRoutes, tokenOut),
+		share:  rankRoutesAtSplitShareInGivenOut(ctx, rankedRoutes, tokenOut, maxSplitRoutes),
+	}
+	return getBestSplitQuoteInGivenOut(ctx, ranking, tokenOut, maxSplitRoutes)
 }
 
 // SetCandidateRouteSearcher replaces the candidate route searcher of the router.

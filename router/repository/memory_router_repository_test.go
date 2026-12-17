@@ -46,3 +46,17 @@ func TestSetCandidateRouteSearchData_DoesNotMutatePublishedData(t *testing.T) {
 	// The previously published entry is unchanged.
 	require.Equal(t, uint64(0), published.SortedPools[0].GetPoolLiquidityCap())
 }
+
+func TestCandidateRouteGraphTracksPublishedLists(t *testing.T) {
+	repo := routerrepo.New(&log.NoOpLogger{})
+	p := domain.CandidatePoolWrapper{ID: 1, PoolDenoms: []string{"in", "out", "out"}, PoolLiquidityCap: sqsatomic.NewUint64(1)}
+	repo.SetCandidateRouteSearchData(map[string]*domain.CandidateRouteDenomData{"in": {SortedPools: []domain.CandidatePoolWrapper{p}}})
+	first := repo.GetCandidateRouteGraph()
+	require.Same(t, first, repo.GetCandidateRouteGraph())
+	require.Equal(t, []int{0}, first.Incoming["out"]["in"])
+	q := domain.CandidatePoolWrapper{ID: 2, PoolDenoms: []string{"in", "other"}, PoolLiquidityCap: sqsatomic.NewUint64(1)}
+	repo.SetCandidateRouteSearchData(map[string]*domain.CandidateRouteDenomData{"in": {SortedPools: []domain.CandidatePoolWrapper{q, p}}})
+	second := repo.GetCandidateRouteGraph()
+	require.Equal(t, []int{1}, second.Incoming["out"]["in"])
+	require.Equal(t, []int{0}, first.Incoming["out"]["in"])
+}
