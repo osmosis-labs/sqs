@@ -3,6 +3,7 @@ package route
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 
@@ -52,60 +53,51 @@ func (r RouteWithOutAmount) GetAmountOut() osmomath.Int {
 }
 
 // CalculateTokenOutByTokenIn calculates the token out amount given the token in amount for each route in r.
-// Returns slice errors for each route than failed to calculate token out.
+// Results and failures retain candidate order, including when RPCs complete out of order.
 func (r RouteImpls) CalculateTokenOutByTokenIn(ctx context.Context, tokenIn sdk.Coin) ([]RouteWithOutAmount, []error) {
-	type result struct {
-		index int
-		data  RouteWithOutAmount
-		err   error
-	}
-
-	routesWithAmountOut := make([]RouteWithOutAmount, 0, len(r))
-	results := make(chan result, len(r))
-
-	// spin up goroutines to calculate token out for each route
-	var wg sync.WaitGroup
-	for i, route := range r {
-		wg.Add(1)
-		go func(i int, r RouteImpl) {
-			defer wg.Done()
-
-			directRouteTokenOut, err := r.CalculateTokenOutByTokenIn(ctx, tokenIn)
+	results := make([]RouteWithOutAmount, 0, len(r))
+	var failures []error
+	if !slices.ContainsFunc(r, func(route RouteImpl) bool { return route.HasGeneralizedCosmWasmPool }) {
+		for _, route := range r {
+			result, err := route.quoteOut(ctx, tokenIn)
 			if err != nil {
-				results <- result{index: i, err: err}
-				return
+				failures = append(failures, err)
+				continue
 			}
-
-			if directRouteTokenOut.Amount.IsNil() {
-				directRouteTokenOut.Amount = osmomath.ZeroInt()
-			}
-
-			results <- result{
-				index: i,
-				data: RouteWithOutAmount{
-					RouteImpl: r,
-					InAmount:  tokenIn.Amount,
-					OutAmount: directRouteTokenOut.Amount,
-				},
-			}
-		}(i, route)
+			results = append(results, result)
+		}
+		return results, failures
 	}
 
-	wg.Wait()      // wait for all goroutines to finish
-	close(results) // close the channel so we can range over it
-
-	// collect results
-	var errors []error
-	for range len(r) {
-		res := <-results
-		if res.err != nil {
-			errors = append(errors, res.err)
+	// Only generalized CosmWasm routes need network I/O. Give each goroutine
+	// its own output slot, then compact successful results after they finish.
+	results = results[:len(r)]
+	errs := make([]error, len(r))
+	var wg sync.WaitGroup
+	for i := range r {
+		wg.Go(func() { results[i], errs[i] = r[i].quoteOut(ctx, tokenIn) })
+	}
+	wg.Wait()
+	successful := results[:0]
+	for i, err := range errs {
+		if err != nil {
+			failures = append(failures, err)
 			continue
 		}
-		routesWithAmountOut = append(routesWithAmountOut, res.data)
+		successful = append(successful, results[i])
 	}
+	return successful, failures
+}
 
-	return routesWithAmountOut, errors
+func (r RouteImpl) quoteOut(ctx context.Context, tokenIn sdk.Coin) (RouteWithOutAmount, error) {
+	out, err := r.CalculateTokenOutByTokenIn(ctx, tokenIn)
+	if err != nil {
+		return RouteWithOutAmount{}, err
+	}
+	if out.Amount.IsNil() {
+		out.Amount = osmomath.ZeroInt()
+	}
+	return RouteWithOutAmount{RouteImpl: r, InAmount: tokenIn.Amount, OutAmount: out.Amount}, nil
 }
 
 // spotPriceErrorResultCounter counts the pools whose spot price could not be computed when
@@ -284,9 +276,7 @@ func (r *RouteImpl) CalculateTokenOutByTokenIn(ctx context.Context, tokenIn sdk.
 	for _, pool := range r.Pools {
 		// Charge taker fee
 		tokenIn = pool.ChargeTakerFeeExactIn(tokenIn)
-		tokenInAmt := tokenIn.Amount.ToLegacyDec()
-
-		if tokenInAmt.IsNil() || tokenInAmt.IsZero() {
+		if tokenIn.Amount.IsNil() || tokenIn.Amount.IsZero() {
 			return sdk.Coin{}, nil
 		}
 
@@ -320,9 +310,7 @@ func (r *RouteImpl) CalculateTokenInByTokenOut(ctx context.Context, tokenOut sdk
 		// Charge taker fee
 		tokenIn = pool.ChargeTakerFeeExactOut(tokenIn)
 
-		tokenInAmt := tokenIn.Amount.ToLegacyDec()
-
-		if tokenInAmt.IsNil() || tokenInAmt.IsZero() {
+		if tokenIn.Amount.IsNil() || tokenIn.Amount.IsZero() {
 			return sdk.Coin{}, nil
 		}
 

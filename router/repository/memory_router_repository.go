@@ -1,7 +1,6 @@
 package routerrepo
 
 import (
-	"fmt"
 	"maps"
 	"slices"
 	"sync"
@@ -46,11 +45,43 @@ var (
 	_ mvc.CandidateRouteSearchDataHolder = &routerRepo{}
 )
 
-type candidateRoutes map[string]*domain.CandidateRouteDenomData
+type candidateRoutes struct {
+	denoms map[string]*domain.CandidateRouteDenomData
+	graph  func() *domain.CandidateRouteGraph
+}
+
+// Only searches that need reverse reachability pay to build the index.
+// Publish it with its forward lists so indices never cross block updates.
+func newCandidateRoutes(denoms map[string]*domain.CandidateRouteDenomData) *candidateRoutes {
+	return &candidateRoutes{denoms: denoms, graph: sync.OnceValue(func() *domain.CandidateRouteGraph {
+		incoming := make(map[string]map[string][]int, len(denoms))
+		for in, data := range denoms {
+			for i, pool := range data.SortedPools {
+				for _, out := range pool.PoolDenoms {
+					if out == in {
+						continue
+					}
+					if incoming[out] == nil {
+						incoming[out] = make(map[string][]int)
+					}
+					indices := incoming[out][in]
+					if len(indices) == 0 || indices[len(indices)-1] != i {
+						incoming[out][in] = append(indices, i)
+					}
+				}
+			}
+		}
+		return &domain.CandidateRouteGraph{Denoms: denoms, Incoming: incoming}
+	})}
+}
+
+func (r *routerRepo) GetCandidateRouteGraph() *domain.CandidateRouteGraph {
+	return r.candidateRouteSearchData.Load().graph()
+}
 
 type routerRepo struct {
 	takerFeeMap              sync.Map
-	candidateRouteSearchData atomic.Value
+	candidateRouteSearchData atomic.Pointer[candidateRoutes]
 	poolHandler              mvc.PoolHandler
 	mu                       sync.Mutex
 
@@ -68,7 +99,7 @@ func New(logger log.Logger) *routerRepo {
 		logger:      logger,
 	}
 
-	repository.candidateRouteSearchData.Store(make(candidateRoutes))
+	repository.candidateRouteSearchData.Store(newCandidateRoutes(make(map[string]*domain.CandidateRouteDenomData)))
 
 	return repository
 }
@@ -144,21 +175,12 @@ func (r *routerRepo) SetTakerFees(takerFees ingesttypes.TakerFeeMap) {
 
 // GetCandidateRouteSearchData implements mvc.RouterUsecase.
 func (r *routerRepo) GetCandidateRouteSearchData() (map[string]*domain.CandidateRouteDenomData, error) {
-	data, ok := r.candidateRouteSearchData.Load().(candidateRoutes)
-	if !ok {
-		return make(candidateRoutes), fmt.Errorf("failed to cast candidate route search data")
-	}
-	return data, nil
+	return r.candidateRouteSearchData.Load().denoms, nil
 }
 
-// GetRankedPoolsByDenom implements mvc.CandidateRouteSearchDataHolder.
+// GetDenomData implements mvc.CandidateRouteSearchDataHolder.
 func (r *routerRepo) GetDenomData(denom string) (*domain.CandidateRouteDenomData, error) {
-	data, ok := r.candidateRouteSearchData.Load().(candidateRoutes)
-	if !ok {
-		return nil, fmt.Errorf("failed to cast candidate route search data")
-	}
-
-	result, exists := data[denom]
+	result, exists := r.candidateRouteSearchData.Load().denoms[denom]
 	if !exists {
 		return &domain.CandidateRouteDenomData{}, nil
 	}
@@ -175,14 +197,8 @@ func (r *routerRepo) SetCandidateRouteSearchData(data map[string]*domain.Candida
 	r.mu.Lock() // for writers
 	defer r.mu.Unlock()
 
-	oldData, ok := r.candidateRouteSearchData.Load().(candidateRoutes)
-	if !ok {
-		r.candidateRouteSearchData.Store(make(candidateRoutes))
-		return
-	}
-
-	newData := make(candidateRoutes)
-
+	oldData := r.candidateRouteSearchData.Load().denoms
+	newData := make(map[string]*domain.CandidateRouteDenomData, len(oldData))
 	maps.Copy(newData, oldData)
 
 	// Some of the pools from the block data may not have a liquidity cap set or it's set to 0.
@@ -251,5 +267,5 @@ func (r *routerRepo) SetCandidateRouteSearchData(data map[string]*domain.Candida
 	// Update new data with block data
 	maps.Copy(newData, data)
 
-	r.candidateRouteSearchData.Store(newData)
+	r.candidateRouteSearchData.Store(newCandidateRoutes(newData))
 }

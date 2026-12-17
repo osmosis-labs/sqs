@@ -3,6 +3,7 @@ package route_test
 import (
 	"context"
 	"testing"
+	"time"
 
 	sdk "github.com/cosmos/cosmos-sdk/types"
 	"github.com/stretchr/testify/suite"
@@ -370,4 +371,41 @@ func (s *RouterTestSuite) TestPrepareResultPoolsInGivenOut() {
 
 func WithRoutePools(r route.RouteImpl, pools []domain.RoutablePool) route.RouteImpl {
 	return routertesting.WithRoutePools(r, pools)
+}
+
+func (s *RouterTestSuite) TestBatchQuoteLocalAndGeneralizedRoutes() {
+	for _, network := range []bool{false, true} {
+		ctx, cancel := context.WithTimeout(s.T().Context(), 5*time.Second)
+		started := make(chan struct{})
+		var routes route.RouteImpls
+		for i := range 3 {
+			pool := &mocks.MockRoutablePool{ID: uint64(i + 1), TakerFee: osmomath.ZeroDec(), CalculateTokenOutByTokenInFunc: func(ctx context.Context, in sdk.Coin) (sdk.Coin, error) {
+				if i == 0 && network {
+					// The first route must be able to wait for another quote to start.
+					select {
+					case <-started:
+					case <-ctx.Done():
+						return sdk.Coin{}, ctx.Err()
+					}
+				}
+				if i == 1 {
+					close(started)
+					return sdk.Coin{}, domain.ErrNoTokensOut
+				}
+				if i == 2 {
+					return sdk.Coin{}, nil
+				}
+				return in, nil
+			}}
+			routes = append(routes, route.RouteImpl{Pools: []domain.RoutablePool{pool}, HasGeneralizedCosmWasmPool: network && i == 1})
+		}
+		in := sdk.NewInt64Coin("uin", 100)
+		results, failures := routes.CalculateTokenOutByTokenIn(ctx, in)
+		cancel()
+		s.Require().Len(failures, 1)
+		s.Require().ErrorIs(failures[0], domain.ErrNoTokensOut)
+		s.Require().Len(results, 2)
+		s.Require().True(results[0].OutAmount.Equal(in.Amount))
+		s.Require().True(results[1].OutAmount.IsZero())
+	}
 }

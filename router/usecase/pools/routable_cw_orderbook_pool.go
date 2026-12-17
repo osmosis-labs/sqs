@@ -12,7 +12,6 @@ import (
 	"github.com/osmosis-labs/sqs/domain"
 
 	"github.com/osmosis-labs/osmosis/osmomath"
-	clmath "github.com/osmosis-labs/osmosis/v33/x/concentrated-liquidity/math"
 	cwpoolmodel "github.com/osmosis-labs/osmosis/v33/x/cosmwasmpool/model"
 	"github.com/osmosis-labs/osmosis/v33/x/poolmanager"
 	poolmanagertypes "github.com/osmosis-labs/osmosis/v33/x/poolmanager/types"
@@ -136,7 +135,7 @@ func (r *routableOrderbookPoolImpl) CalculateTokenOutByTokenIn(ctx context.Conte
 		}
 
 		// Calculate the price for the current tick
-		tickPrice, err := clmath.TickToPrice(tick.TickId)
+		tickPrice, err := tickToPriceCache.get(tick.TickId)
 		if err != nil {
 			return sdk.Coin{}, err
 		}
@@ -267,7 +266,7 @@ func (r *routableOrderbookPoolImpl) CalcSpotPrice(ctx context.Context, baseDenom
 	tick := r.OrderbookData.Ticks[tickIdx]
 
 	// Calculate the price for the current tick
-	tickPrice, err := clmath.TickToPrice(tick.TickId)
+	tickPrice, err := tickToPriceCache.get(tick.TickId)
 	if err != nil {
 		return osmomath.BigDec{}, err
 	}

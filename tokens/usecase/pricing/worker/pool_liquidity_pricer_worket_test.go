@@ -445,7 +445,8 @@ func (s *PoolLiquidityComputeWorkerSuite) TestCreatePoolDenomMetaData_EmptiedPoo
 		},
 	}
 
-	poolLiquidityPricerWorker := worker.NewPoolLiquidityWorker(&mocks.TokensUsecaseMock{}, &poolLiquidityHandlerMock, &poolHandlerMock, liquidityPricer, &log.NoOpLogger{})
+	tokens := &mocks.TokensUsecaseMock{GetChainScalingFactorByDenomMutFunc: poolLiquidityHandlerMock.GetChainScalingFactorByDenomMut}
+	poolLiquidityPricerWorker := worker.NewPoolLiquidityWorker(tokens, &poolLiquidityHandlerMock, &poolHandlerMock, liquidityPricer, &log.NoOpLogger{})
 
 	blockPoolMetadata := domain.BlockPoolMetadata{
 		DenomPoolLiquidityMap: domain.DenomPoolLiquidityMap{
@@ -939,5 +940,61 @@ func (s *PoolLiquidityComputeWorkerSuite) TestOnPricingUpdate_BlockWithoutPoolsK
 		for _, pool := range poolsAfter {
 			s.Require().Equal(capsBefore[pool.GetId()], pool.GetLiquidityCap().String(), "pool %d", pool.GetId())
 		}
+	}
+}
+
+type countingPoolHandler struct {
+	mocks.PoolHandlerMock
+	queries [][]uint64
+}
+
+func (h *countingPoolHandler) GetPools(opts ...domain.PoolsOption) ([]ingesttypes.PoolI, uint64, error) {
+	var options domain.PoolsOptions
+	for _, opt := range opts {
+		opt(&options)
+	}
+	h.queries = append(h.queries, options.Filter.PoolId)
+	return h.PoolHandlerMock.GetPools(opts...)
+}
+
+func (s *PoolLiquidityComputeWorkerSuite) TestEffectiveLiquidityBatch() {
+	handler := &countingPoolHandler{}
+	handler.Pools = []ingesttypes.PoolI{
+		&mocks.MockRoutablePool{ID: 1, Balances: sdk.NewCoins(defaultUOSMOBalance, defaultATOMBalance)},
+		// Exactly 1% of the larger balance is below the strict threshold.
+		&mocks.MockRoutablePool{ID: 2, Balances: sdk.NewCoins(defaultUOSMOBalance, sdk.NewCoin(ATOM, defaultLiquidity.QuoRaw(100)))},
+	}
+	lookups := 0
+	scale := mocks.SetupMockScalingFactorCbFromMap(defaultScalingFactorMap)
+	tokens := &mocks.TokensUsecaseMock{GetChainScalingFactorByDenomMutFunc: func(denom string) (osmomath.Dec, error) {
+		lookups++
+		return scale(denom)
+	}}
+	w := worker.NewPoolLiquidityWorker(tokens, nil, handler, worker.NewLiquidityPricer(USDC, scale), &log.NoOpLogger{})
+	block := domain.BlockPoolMetadata{
+		UpdatedDenoms:         map[string]struct{}{UOSMO: {}, ATOM: {}},
+		PoolIDs:               map[uint64]struct{}{1: {}},
+		DenomPoolLiquidityMap: domain.DenomPoolLiquidityMap{},
+	}
+	for _, denom := range []string{UOSMO, ATOM} {
+		block.DenomPoolLiquidityMap[denom] = domain.DenomPoolLiquidityData{TotalLiquidity: defaultLiquidity.MulRaw(2), Pools: map[uint64]osmomath.Int{1: defaultLiquidity, 2: defaultLiquidity, 3: osmomath.ZeroInt()}}
+	}
+	result := w.RepriceDenomsMetadata(defaultHeight, defaultBlockPriceUpdates, USDC, block)
+	s.Require().Len(handler.queries, 1)
+	s.Require().ElementsMatch([]uint64{1, 2}, handler.queries[0])
+	s.Require().Equal(4, lookups)
+	for denom := range block.UpdatedDenoms {
+		s.Require().Equal(defaultLiquidityCap, result[denom].TotalEffectiveLiquidityCap)
+		standalone, err := w.CreatePoolDenomMetaData(denom, defaultHeight, defaultBlockPriceUpdates, USDC, block)
+		s.Require().NoError(err)
+		s.Require().Equal(standalone, result[denom])
+	}
+	// Missing scaling factors must leave the effective cap unset without
+	// losing the denom's total or borrowing the previous update's results.
+	tokens.GetChainScalingFactorByDenomMutFunc = func(string) (osmomath.Dec, error) { return osmomath.Dec{}, errors.New("missing scale") }
+	result = w.RepriceDenomsMetadata(defaultHeight+1, defaultBlockPriceUpdates, USDC, block)
+	for denom := range block.UpdatedDenoms {
+		s.Require().True(result[denom].TotalEffectiveLiquidityCap.IsNil())
+		s.Require().Equal(defaultLiquidityCap.MulRaw(2), result[denom].TotalLiquidityCap)
 	}
 }

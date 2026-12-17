@@ -136,3 +136,11 @@ type CandidateRouteDenomData struct {
 	// for ATOM/OSMO, we would have an entry from ATOM to 23 in this map.
 	CanonicalOrderbooks map[string]CandidatePoolWrapper
 }
+
+// CandidateRouteGraph pairs the published forward lists with their reverse
+// index. Incoming[out][in] holds indices in Denoms[in].SortedPools, in order.
+// A pool need not appear on both denoms' lists.
+type CandidateRouteGraph struct {
+	Denoms   map[string]*CandidateRouteDenomData
+	Incoming map[string]map[string][]int
+}
