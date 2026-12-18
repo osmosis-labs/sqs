@@ -35,11 +35,20 @@ Ref: https://keepachangelog.com/en/1.0.0/
 
 # Changelog
 
-## Unreleased
+## v33.0.0
+
+Builds against the osmosis v33 module (`github.com/osmosis-labs/osmosis/v33`, `v33.0.0`, with osmomath and osmoutils v0.0.20) and Go 1.27.4, for the osmosis-1 upgrade to v33 at height 78,391,000.
 
 ### Features
 
-- Quotes never pay out a denom listed in `router.excluded-out-denoms`, at the last hop or an intermediate one, including custom direct quotes. The denom can still be swapped in, and chain pricing still prices it. The default lists native WBTC, retired on osmosis-1 at the v33 upgrade
+- #776 | Quotes never pay out a denom listed in `router.excluded-out-denoms`, at the last hop or an intermediate one, including custom direct quotes. The denom can still be swapped in, and chain pricing still prices it. The default lists native WBTC, retired on osmosis-1 at the v33 upgrade
+
+### Improvements
+
+- #777 | Faster candidate route search, concentrated liquidity swaps, quote splits and liquidity pricing. Candidate route searches and concentrated swaps on mainnet pools match the previous implementation in parity tests
+- #779, #774 | Move from the osmosis v31 module to v33, through v32
+- #775 | Patch vulnerable Go toolchain and dependencies (Go 1.27.2 to 1.27.4)
+- #778 | Fix the request examples in the README
 
 ## v32.4.0
 
