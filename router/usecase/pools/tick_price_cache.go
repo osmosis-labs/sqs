@@ -4,7 +4,7 @@ import (
 	"sync/atomic"
 
 	"github.com/osmosis-labs/osmosis/osmomath"
-	clmath "github.com/osmosis-labs/osmosis/v32/x/concentrated-liquidity/math"
+	clmath "github.com/osmosis-labs/osmosis/v33/x/concentrated-liquidity/math"
 )
 
 // A slot holds one immutable tick and price. A collision replaces the entry,

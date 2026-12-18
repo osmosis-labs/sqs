@@ -16,9 +16,9 @@ import (
 	"github.com/labstack/echo/v4"
 
 	"github.com/osmosis-labs/osmosis/osmomath"
-	"github.com/osmosis-labs/osmosis/v32/ingest/types/passthroughdomain"
-	"github.com/osmosis-labs/osmosis/v32/x/gamm/pool-models/balancer"
-	poolmanagertypes "github.com/osmosis-labs/osmosis/v32/x/poolmanager/types"
+	"github.com/osmosis-labs/osmosis/v33/ingest/types/passthroughdomain"
+	"github.com/osmosis-labs/osmosis/v33/x/gamm/pool-models/balancer"
+	poolmanagertypes "github.com/osmosis-labs/osmosis/v33/x/poolmanager/types"
 	sqsosmomath "github.com/osmosis-labs/sqs/domain/osmomath"
 )
 

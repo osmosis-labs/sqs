@@ -6,9 +6,9 @@ import (
 
 	sdk "github.com/cosmos/cosmos-sdk/types"
 	"github.com/osmosis-labs/osmosis/osmomath"
-	clmath "github.com/osmosis-labs/osmosis/v32/x/concentrated-liquidity/math"
-	concentratedmodel "github.com/osmosis-labs/osmosis/v32/x/concentrated-liquidity/model"
-	"github.com/osmosis-labs/osmosis/v32/x/concentrated-liquidity/swapstrategy"
+	clmath "github.com/osmosis-labs/osmosis/v33/x/concentrated-liquidity/math"
+	concentratedmodel "github.com/osmosis-labs/osmosis/v33/x/concentrated-liquidity/model"
+	"github.com/osmosis-labs/osmosis/v33/x/concentrated-liquidity/swapstrategy"
 	"github.com/osmosis-labs/sqs/domain"
 	cosmwasmdomain "github.com/osmosis-labs/sqs/domain/cosmwasm"
 	ingesttypes "github.com/osmosis-labs/sqs/ingest/types"
