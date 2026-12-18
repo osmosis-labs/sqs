@@ -35,6 +35,12 @@ Ref: https://keepachangelog.com/en/1.0.0/
 
 # Changelog
 
+## Unreleased
+
+### Features
+
+- Quotes never pay out a denom listed in `router.excluded-out-denoms`, at the last hop or an intermediate one, including custom direct quotes. The denom can still be swapped in, and chain pricing still prices it. The default lists native WBTC, retired on osmosis-1 at the v33 upgrade
+
 ## v32.4.0
 
 ### Bug Fixes

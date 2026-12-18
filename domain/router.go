@@ -113,6 +113,11 @@ type RouterConfig struct {
 	// e.g. a frozen transmuter or a pool whose swaps fail onchain.
 	ExcludedPoolIDs []uint64 `mapstructure:"excluded-pool-ids"`
 
+	// Denoms that no quote may pay out, at any hop, e.g. a retired asset that holders
+	// should only swap away from. They can still be swapped in, and chain pricing,
+	// which quotes them as the token out, still prices them.
+	ExcludedOutDenoms []string `mapstructure:"excluded-out-denoms"`
+
 	// Maximum number of pools in one route.
 	MaxPoolsPerRoute int `mapstructure:"max-pools-per-route"`
 

@@ -163,6 +163,11 @@ var DefaultConfig = Config{
 			DustThreshold:    0.99,
 			CoingeckoMargin:  0.1,
 		},
+		ExcludedOutDenoms: []string{
+			// Native WBTC, retired on osmosis-1 at the v33 upgrade: it can't be sent over IBC and is
+			// only redeemed through WBTC merchants, so it must not be taken back out of allBTC.
+			"factory/osmo1z0qrq605sjgcqpylfl4aa6s90x738j7m58wyatt0tdzflg2ha26q67k743/wbtc",
+		},
 	},
 	Pricing: &PricingConfig{
 		CacheExpiryMs:              2000,

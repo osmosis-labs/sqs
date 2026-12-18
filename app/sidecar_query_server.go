@@ -275,9 +275,15 @@ func NewSideCarQueryServer(ctx context.Context, appCodec codec.Codec, config dom
 		logger.Info("excluding pools from routing and pricing", zap.Uint64s("pool_ids", config.Router.ExcludedPoolIDs))
 	}
 	candidateRouteSearcher := routerUseCase.NewCandidateRouteFinder(routerRepository, config.Router.ExcludedPoolIDs, logger).WithTransmuterStatuses(transmuterStatuses)
+	// Quotes never pay out an excluded out denom. Chain pricing keeps the unrestricted searcher,
+	// since it prices a denom by quoting it as the token out.
+	if len(config.Router.ExcludedOutDenoms) > 0 {
+		logger.Info("excluding denoms as quote outputs", zap.Strings("denoms", config.Router.ExcludedOutDenoms))
+	}
+	quoteCandidateRouteSearcher := candidateRouteSearcher.WithExcludedOutDenoms(config.Router.ExcludedOutDenoms)
 
 	// Initialize router repository, usecase
-	routerUsecase := routerUseCase.NewRouterUsecase(routerRepository, poolsUseCase, candidateRouteSearcher, tokensUseCase, *config.Router, poolsUseCase.GetCosmWasmPoolConfig(), logger, cache.New(), cache.New())
+	routerUsecase := routerUseCase.NewRouterUsecase(routerRepository, poolsUseCase, quoteCandidateRouteSearcher, tokensUseCase, *config.Router, poolsUseCase.GetCosmWasmPoolConfig(), logger, cache.New(), cache.New())
 	if config.ServeFromState {
 		if err := routerUsecase.LoadRouterStateFiles(); err != nil {
 			panic(fmt.Errorf("failed to load router state files: %w", err))
