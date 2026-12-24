@@ -12,7 +12,7 @@ curl "localhost:9092/router/quote?tokenIn=5000000uosmo&tokenOutDenom=uion" | jq 
 ### Pools
 
 ```bash
-curl "localhost:9092/pools/all" | jq .
+curl "localhost:9092/pools" | jq .
 ```
 
 ## Trade-offs To Re-evaluate
